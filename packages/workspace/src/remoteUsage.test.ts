@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 
 import type { SSHLocation } from '@quimbyhq/types'
@@ -33,12 +33,14 @@ import {
   getRemoteWorkspaceReclaimableKb,
   getRemoteWorkspaceUnlandedWork,
   isReclaimableIgnoredPath,
+  isReclaimableStrayCachePath,
   isValidStorageMinFree,
   listRemoteAgentIds,
   parseRemoteDiskUsage,
   parseRemoteWorkspaceUsage,
   remoteDiskWarning,
   removeRemoteReclaimableDirs,
+  removeRemoteStrayCaches,
   resolveStorageMinFreeKb,
   scanRemoteWorkspaceUsage,
   selectOrphanSandboxes,
@@ -83,6 +85,32 @@ async function makeAgentRepo(): Promise<string> {
   // An ignored directory that is itself someone's checkout must never read as build output.
   await mkdir(join(repo, 'vendor/.git'), { recursive: true })
   return repo
+}
+
+const ZIG_ENTRY = '0123456789abcdef0123456789abcdef'
+
+async function makeCargoCache(repo: string, path: string, ageHours = 0): Promise<string> {
+  const dir = join(repo, '..', path)
+  await mkdir(join(dir, 'debug'), { recursive: true })
+  await writeFile(join(dir, 'CACHEDIR.TAG'), 'Signature')
+  await writeFile(join(dir, '.rustc_info.json'), '{}')
+  await writeFile(join(dir, 'debug/big.bin'), Buffer.alloc(64 * 1024))
+  await age(dir, ageHours)
+  return dir
+}
+
+async function makeZigCache(repo: string, path: string, entry = ZIG_ENTRY): Promise<string> {
+  const dir = join(repo, '..', path)
+  await mkdir(join(dir, 'h'), { recursive: true })
+  await mkdir(join(dir, 'tmp'), { recursive: true })
+  await mkdir(join(dir, 'o', entry), { recursive: true })
+  await writeFile(join(dir, 'o', entry, 'a.o'), Buffer.alloc(64 * 1024))
+  await age(dir, 48)
+  return dir
+}
+
+async function age(dir: string, hours: number): Promise<void> {
+  await execa('find', [dir, '-type', 'f', '-exec', 'touch', '-d', `${hours} hours ago`, '{}', '+'])
 }
 
 function usage(partial: Partial<RemoteWorkspaceUsage> & { id: string }): RemoteWorkspaceUsage {
@@ -146,6 +174,28 @@ describe('isReclaimableIgnoredPath', () => {
   it('refuses paths that could escape the repo or hit git/quimby state', () => {
     for (const p of ['', '/etc', '../x', 'a/../../b', '.git', 'x/.quimby', '.', 'a//b']) {
       expect(isReclaimableIgnoredPath(p)).toBe(false)
+    }
+  })
+})
+
+describe('isReclaimableStrayCachePath', () => {
+  it('accepts a cache wherever the agent put it', () => {
+    for (const path of ['t-target', '.cargo-tmp/target', 'review.x1/repo/target']) {
+      expect(isReclaimableStrayCachePath(path)).toBe(true)
+    }
+  })
+
+  it('refuses the clone, the mailbox, kept evidence, and anything unsafe', () => {
+    for (const path of [
+      'repo/target',
+      'handoff/in/received/p/target',
+      'status/target',
+      'evidence/run/target',
+      '.scratch-archive/a/global',
+      'secrets/target',
+      '../other/target',
+    ]) {
+      expect(isReclaimableStrayCachePath(path)).toBe(false)
     }
   })
 })
@@ -279,6 +329,17 @@ describe('removeRemoteReclaimableDirs', () => {
     expect(existsSync(join(repo, '../status.md'))).toBe(true)
   })
 
+  it('records what it removed for the agent, and drops build info describing it', async () => {
+    const repo = await makeAgentRepo()
+    await writeFile(join(repo, '.gitignore'), 'target/\n*.tsbuildinfo\n.env\n')
+    await writeFile(join(repo, 'a.tsbuildinfo'), '{}')
+    await removeRemoteReclaimableDirs(location, WS, AGENT, ['target'])
+    const log = await readFile(join(repo, '../build-cache.log'), 'utf8')
+    expect(log).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\dZ\trepo\/target\n$/)
+    expect(existsSync(join(repo, 'a.tsbuildinfo'))).toBe(false)
+    expect(existsSync(join(repo, '.env'))).toBe(true)
+  })
+
   it('re-checks for a live session at deletion time and removes nothing when it finds one', async () => {
     // The scan that judged the agent idle can be minutes old; an agent started since must win.
     const repo = await makeAgentRepo()
@@ -311,6 +372,63 @@ describe('removeRemoteReclaimableDirs', () => {
   })
 })
 
+describe('removeRemoteStrayCaches', () => {
+  it('removes confirmed caches and nothing that merely shares a name', async () => {
+    const repo = await makeAgentRepo()
+    const cache = await makeCargoCache(repo, 'work/t-target', 48)
+    const lookalike = join(repo, '../target')
+    await mkdir(lookalike)
+    await writeFile(join(lookalike, 'notes.md'), 'mine')
+    const out = await removeRemoteStrayCaches(location, WS, AGENT, [
+      'work/t-target',
+      'target',
+      'repo/target',
+    ])
+    expect(out.removed).toEqual(['work/t-target'])
+    expect(existsSync(cache)).toBe(false)
+    expect(existsSync(join(lookalike, 'notes.md'))).toBe(true)
+    expect(existsSync(join(repo, 'target'))).toBe(true)
+  })
+
+  it('removes unmarked output from build-cache/, only at its top level, and records it', async () => {
+    const repo = await makeAgentRepo()
+    const declared = join(repo, '../build-cache/hxcpp/obj')
+    await mkdir(declared, { recursive: true })
+    await writeFile(join(declared, 'a.o'), Buffer.alloc(64 * 1024))
+    const u = await scanRemoteWorkspaceUsage(location, WS, { sizes: true, liveSessions: new Set() })
+    expect(u.agents[0].strayCaches?.map((c) => c.path)).toEqual(['build-cache/hxcpp'])
+    const nested = await removeRemoteStrayCaches(location, WS, AGENT, ['build-cache/hxcpp/obj'])
+    expect(nested.removed).toEqual([])
+    const out = await removeRemoteStrayCaches(location, WS, AGENT, ['build-cache/hxcpp'])
+    expect(out.removed).toEqual(['build-cache/hxcpp'])
+    expect(await readFile(join(repo, '../build-cache.log'), 'utf8')).toContain(
+      '\tbuild-cache/hxcpp\n',
+    )
+  })
+
+  it('keeps a cache written to since the scan when an idle window applies', async () => {
+    const repo = await makeAgentRepo()
+    const fresh = await makeCargoCache(repo, 'fresh')
+    await makeCargoCache(repo, 'old', 48)
+    const out = await removeRemoteStrayCaches(location, WS, AGENT, ['fresh', 'old'], {
+      idleMinutes: 1440,
+    })
+    expect(out.removed).toEqual(['old'])
+    expect(existsSync(fresh)).toBe(true)
+  })
+
+  it('never follows a symlink out of the agent directory', async () => {
+    const repo = await makeAgentRepo()
+    const outside = join(fakeHome.dir, 'elsewhere')
+    await makeCargoCache(repo, 'real', 48)
+    await execa('mv', [join(repo, '../real'), outside])
+    await symlink(outside, join(repo, '../link'))
+    const out = await removeRemoteStrayCaches(location, WS, AGENT, ['link'])
+    expect(out.removed).toEqual([])
+    expect(existsSync(join(outside, 'CACHEDIR.TAG'))).toBe(true)
+  })
+})
+
 describe('resolveStorageMinFreeKb', () => {
   it('reads percentages and absolute sizes, defaulting to 10%', () => {
     expect(resolveStorageMinFreeKb({ storage: { minFree: '25%' } }, 1000)).toBe(250)
@@ -339,6 +457,34 @@ describe('scanRemoteWorkspaceUsage', () => {
     // target/ is offered; .env is a file, secrets/ is protected, vendor/ is a nested repo.
     expect(agent.reclaimable.map((d) => d.path)).toEqual(['target'])
     expect(agent.reclaimable[0].sizeKb).toBeGreaterThanOrEqual(64)
+  })
+
+  it('finds build caches beside the clone by signature, with each one’s own age', async () => {
+    const repo = await makeAgentRepo()
+    await makeCargoCache(repo, 't-target')
+    await makeCargoCache(repo, 'my work/old', 48)
+    await makeCargoCache(repo, 'my work/old/nested', 48)
+    await makeZigCache(repo, '.tools/zc')
+    // Right shape, wrong contents: `o/` holding anything but hashes is not a zig cache.
+    await makeZigCache(repo, 'letters', 'orange')
+    // Someone's checkout inside, and a target a checkout tracks: both are work.
+    const owned = await makeCargoCache(repo, 'owned', 48)
+    await mkdir(join(owned, 'checkout/.git'), { recursive: true })
+    const tracked = await makeCargoCache(repo, 'co/target', 48)
+    await execa('git', ['init', '-q'], { cwd: join(tracked, '..') })
+    await execa('git', ['add', '-f', 'target'], { cwd: join(tracked, '..') })
+
+    const u = await scanRemoteWorkspaceUsage(location, WS, { sizes: true, liveSessions: new Set() })
+    const found = u.agents[0].strayCaches ?? []
+    expect(Object.fromEntries(found.map((c) => [c.path, c.idle]))).toEqual({
+      't-target': false,
+      'my work/old': true,
+      '.tools/zc': true,
+    })
+    expect(found.every((c) => c.sizeKb >= 64)).toBe(true)
+    const ws = join(fakeHome.dir, '.quimby/workspaces', WS)
+    const { stdout } = await execa('du', ['-sk', ws])
+    expect(u.sizeKb).toBe(Number(stdout.split('\t')[0]))
   })
 
   it('totals the workspace exactly as one du of it would, while walking it once', async () => {

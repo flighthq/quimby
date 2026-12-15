@@ -12,6 +12,19 @@ export interface RemoteReclaimableDir {
   sizeKb: number
 }
 
+/**
+ * A build cache an agent keeps in its directory but OUTSIDE `repo/`, where no `.gitignore` can
+ * describe it. Either an entry of `build-cache/`, which the agent's instructions declare disposable,
+ * or recognized anywhere else by what the build tool wrote into it.
+ */
+export interface RemoteStrayCache {
+  /** Relative to the agent directory, no trailing slash. */
+  path: string
+  sizeKb: number
+  /** Nothing in it was written within the scan's idle window, so it is safe even on a live agent. */
+  idle: boolean
+}
+
 /** What one remote agent is costing and whether anything in it is unlanded work. */
 export interface RemoteAgentUsage {
   id: string
@@ -26,6 +39,8 @@ export interface RemoteAgentUsage {
   live: boolean
   /** Only populated by a sized scan; already filtered through `isReclaimableIgnoredPath`. */
   reclaimable: RemoteReclaimableDir[]
+  /** Caches beside `repo/`; only set by a sized scan that found some. */
+  strayCaches?: RemoteStrayCache[]
 }
 
 /** One remote workspace's usage, activity and unlanded work, from `scanRemoteWorkspaceUsage`. */
@@ -90,7 +105,9 @@ export function getRemoteWorkspaceLiveCount(usage: Readonly<RemoteWorkspaceUsage
 
 export function getRemoteWorkspaceReclaimableKb(usage: Readonly<RemoteWorkspaceUsage>): number {
   return usage.agents.reduce(
-    (sum, agent) => sum + agent.reclaimable.reduce((s, dir) => s + dir.sizeKb, 0),
+    (sum, agent) =>
+      sum +
+      [...agent.reclaimable, ...(agent.strayCaches ?? [])].reduce((s, dir) => s + dir.sizeKb, 0),
     0,
   )
 }
@@ -144,6 +161,18 @@ export function isReclaimableIgnoredPath(path: string): boolean {
   return true
 }
 
+/**
+ * Whether a cache found beside `repo/` may be deleted. On top of the ignored-path rules, anything
+ * filed under an evidence or archive directory was kept deliberately, and quimby's own trees and
+ * the clone itself (which has its own, git-based rule) are never in scope.
+ */
+export function isReclaimableStrayCachePath(path: string): boolean {
+  if (!isReclaimableIgnoredPath(path)) return false
+  const segments = path.split('/')
+  if (['repo', 'handoff', 'status'].includes(segments[0])) return false
+  return !segments.some((segment) => /^evidence$|archive/i.test(segment))
+}
+
 /** Every agent id with a directory in any workspace on the host. */
 export async function listRemoteAgentIds(
   location: Readonly<SSHLocation & { host: string }>,
@@ -195,6 +224,7 @@ export function parseRemoteWorkspaceUsage(
 ): RemoteWorkspaceUsage {
   const agents = new Map<string, RemoteAgentUsage>()
   const candidates = new Map<string, string[]>()
+  const strays = new Map<string, { path: string; idle: boolean }[]>()
   const duLines: { kb: number; path: string }[] = []
   let root: string | undefined
   let dedupes = false
@@ -241,6 +271,13 @@ export function parseRemoteWorkspaceUsage(
         candidates.set(agentId, [...(candidates.get(agentId) ?? []), path])
         break
       }
+      case 'QBSC': {
+        const [, agentId, idle, ...rest] = parts
+        const path = rest.join('\t')
+        if (!agentId || !isReclaimableStrayCachePath(path)) break
+        strays.set(agentId, [...(strays.get(agentId) ?? []), { path, idle: idle === '1' }])
+        break
+      }
     }
   }
   const sizeOf = new Map(duLines.map((line) => [line.path, line.kb]))
@@ -253,6 +290,17 @@ export function parseRemoteWorkspaceUsage(
         sizeKb: sizeOf.get(`${root}/.quimby/agents/${agentId}/repo/${path}`),
       }))
       .filter((dir): dir is RemoteReclaimableDir => dir.sizeKb !== undefined)
+      .sort((a, b) => b.sizeKb - a.sizeKb)
+  }
+  for (const [agentId, caches] of strays) {
+    const agent = agents.get(agentId)
+    if (!agent || root === undefined) continue
+    agent.strayCaches = caches
+      .map((cache) => ({
+        ...cache,
+        sizeKb: sizeOf.get(`${root}/.quimby/agents/${agentId}/${cache.path}`),
+      }))
+      .filter((cache): cache is RemoteStrayCache => cache.sizeKb !== undefined)
       .sort((a, b) => b.sizeKb - a.sizeKb)
   }
   // With a deduping `du` the workspace line is only the remainder, so the total is every line; with
@@ -273,7 +321,10 @@ export function parseRemoteWorkspaceUsage(
 }
 
 /**
- * Delete build-output directories from one remote agent's clone. Every path is re-validated here,
+ * Delete build-output directories from one remote agent's clone, recording each in the agent's
+ * `build-cache.log` so its tool can say the host did it. TypeScript's ignored `*.tsbuildinfo` files go
+ * too: they describe output that is now gone, and a typecheck trusting one reports phantom errors.
+ * Every path is re-validated here,
  * not just at scan time, because this is the one call that cannot be undone; the list travels on
  * stdin so an unbounded set of paths never lands on a command line (or in an error message).
  *
@@ -291,17 +342,60 @@ export async function removeRemoteReclaimableDirs(
 ): Promise<{ removed: string[]; live: boolean }> {
   const safe = paths.filter(isReclaimableIgnoredPath)
   if (safe.length === 0) return { removed: [], live: false }
-  const repo = `"$HOME/.quimby/workspaces/"${sq(workspaceId)}"/.quimby/agents/"${sq(agentId)}"/repo"`
+  const dir = `"$HOME/.quimby/workspaces/"${sq(workspaceId)}"/.quimby/agents/"${sq(agentId)}`
   // `=` makes tmux match the session name exactly; a bare target also accepts a prefix.
   const liveGuard = opts.includeLive
     ? ''
     : `tmux -L quimby has-session -t ${sq(`=${tmuxSessionName(agentId)}`)} 2>/dev/null && { printf 'QBLIVE\\n'; exit 0; }; `
   const out = await getSSHTransport(location).exec(
-    `${liveGuard}cd ${repo} || exit 1; while IFS= read -r p; do [ -n "$p" ] && rm -rf -- "./$p"; done`,
+    `${liveGuard}${REMOVAL_LOG_FUNCTIONS} cd ${dir} || exit 1; b=$(pwd -P); cd repo || exit 1; ` +
+      'while IFS= read -r p; do [ -n "$p" ] || continue; rm -rf -- "./${p:?}" </dev/null; ' +
+      '[ -e "./$p" ] || qblog "$b" "repo/$p"; done; qbtrim "$b"; ' +
+      "git ls-files -z --others --ignored --exclude-standard -- '*.tsbuildinfo' 2>/dev/null | " +
+      'xargs -0 rm -f -- 2>/dev/null; true',
     { input: `${safe.join('\n')}\n` },
   )
   if (out.includes('QBLIVE')) return { removed: [], live: true }
   return { removed: safe, live: false }
+}
+
+/**
+ * Delete build caches an agent keeps beside its clone, returning the ones actually removed.
+ *
+ * Everything the scan concluded is re-established on the host immediately before each `rm`: that
+ * the path is a real directory reached through no symlink, that it still carries a build tool's own
+ * marker, and that it holds no repository or tracked file. With `idleMinutes` it must also have had
+ * no write in that long — that is what makes this safe beside a live session, where a whole-agent
+ * check would either block everything or protect nothing.
+ */
+export async function removeRemoteStrayCaches(
+  location: Readonly<SSHLocation & { host: string }>,
+  workspaceId: string,
+  agentId: string,
+  paths: readonly string[],
+  opts: Readonly<{ idleMinutes?: number }> = {},
+): Promise<{ removed: string[] }> {
+  const safe = paths.filter(isReclaimableStrayCachePath)
+  if (safe.length === 0) return { removed: [] }
+  const dir = `"$HOME/.quimby/workspaces/"${sq(workspaceId)}"/.quimby/agents/"${sq(agentId)}`
+  const idleGuard =
+    opts.idleMinutes === undefined
+      ? ''
+      : `qbidle "$b/$p" ${minutes(opts.idleMinutes)} || continue; `
+  const out = await getSSHTransport(location).exec(
+    `${STRAY_CACHE_FUNCTIONS} ${REMOVAL_LOG_FUNCTIONS} cd ${dir} || exit 1; b=$(pwd -P); while IFS= read -r p; do ` +
+      '[ -n "$p" ] && [ "$(cd -- "$b/$p" 2>/dev/null && pwd -P)" = "$b/$p" ] || continue; ' +
+      `{ qbdeclared "$p" || qbcache "$b/$p"; } && qbunowned "$b/$p" || continue; ${idleGuard}` +
+      `rm -rf -- "\${b:?}/\${p:?}" </dev/null; [ -e "$b/$p" ] || { printf 'QBRM\\t%s\\n' "$p"; qblog "$b" "$p"; }; done; qbtrim "$b"; true`,
+    { input: `${safe.join('\n')}\n` },
+  )
+  const gone = new Set(
+    out
+      .split('\n')
+      .filter((line) => line.startsWith('QBRM\t'))
+      .map((line) => line.slice('QBRM\t'.length)),
+  )
+  return { removed: safe.filter((path) => gone.has(path)) }
 }
 
 /**
@@ -371,12 +465,19 @@ export async function scanRemoteWorkspaceUsage(
     /** With `sizes`, also total the whole workspace (default true). Cleaning needs only the build dirs. */
     total?: boolean
     liveSessions?: ReadonlySet<string>
+    /** How long a cache beside `repo/` must go unwritten to count as idle (default 24h). */
+    cacheIdleMinutes?: number
   }> = {},
 ): Promise<RemoteWorkspaceUsage> {
   const live = opts.liveSessions ?? (await listRemoteLiveSessions(location))
   const sizes = opts.sizes ?? false
   const out = await getSSHTransport(location).exec(
-    remoteUsageScanScript(id, sizes, sizes && (opts.total ?? true)),
+    remoteUsageScanScript(
+      id,
+      sizes,
+      sizes && (opts.total ?? true),
+      opts.cacheIdleMinutes ?? DEFAULT_CACHE_IDLE_MINUTES,
+    ),
   )
   return parseRemoteWorkspaceUsage(id, out, live)
 }
@@ -473,6 +574,10 @@ function isCount(value: string | undefined): boolean {
   return value !== undefined && /^\d+$/.test(value)
 }
 
+function minutes(value: number): number {
+  return Math.max(0, Math.ceil(value))
+}
+
 function parseMinFreePercent(value: string | number | undefined): number | null {
   if (typeof value !== 'string') return null
   const match = /^\s*(\d+(?:\.\d+)?)\s*%\s*$/.exec(value)
@@ -491,7 +596,12 @@ function parseMinFreePercent(value: string | number | undefined): number | null 
 // directory and then the whole workspace separately walked them twice, on exactly the hosts where
 // that walk is the entire cost. A tiny probe confirms this `du` dedupes; if one ever does not, its
 // workspace line is a full total on its own, and the parser reads it that way instead.
-function remoteUsageScanScript(id: string, sizes: boolean, total: boolean): string {
+function remoteUsageScanScript(
+  id: string,
+  sizes: boolean,
+  total: boolean,
+  cacheIdleMinutes: number,
+): string {
   const ignoredDirs = sizes
     ? [
         'git -C "$r" -c core.quotePath=false ls-files --others --ignored --exclude-standard --directory 2>/dev/null |',
@@ -502,6 +612,28 @@ function remoteUsageScanScript(id: string, sizes: boolean, total: boolean): stri
         // stay in the workspace remainder.
         '[ "$n" = 0 ] && printf "%s\\n" "$r/$p" >> "$tf";;',
         'esac; done;',
+      ]
+    : []
+  // `find` reports both markers; a marker's parent is only a candidate until `qbcache` confirms it.
+  // Sorted, so a cache nested in one already taken is dropped and its bytes are counted once.
+  const strayCaches = sizes
+    ? [
+        'last=;',
+        'find "$a" \\( -path "$a/repo" -o -path "$a/handoff" -o -path "$a/status" -o -path "$a/build-cache" -o -name .git -o -name node_modules -o -name .fingerprint -o -name incremental \\) -prune',
+        '-o \\( -type f -name .rustc_info.json -o -type d -name o \\) -print 2>/dev/null |',
+        "sed 's,/[^/]*$,,' | LC_ALL=C sort -u | while IFS= read -r p; do",
+        '[ "$p" = "$a" ] && continue; [ -n "$last" ] && case "$p" in "$last"/*) continue;; esac;',
+        'qbcache "$p" && qbunowned "$p" || continue; last=$p;',
+        `i=0; qbidle "$p" ${minutes(cacheIdleMinutes)} && i=1;`,
+        `printf 'QBSC\\t%s\\t%s\\t%s\\n' "$aid" "$i" "\${p#"$a"/}"; printf '%s\\n' "$p" >> "$tf";`,
+        'done;',
+        // Everything directly under build-cache/ is disposable by declaration, so it needs no
+        // signature — this is what reaches output no tool marks (hxcpp, a generated test tree).
+        'for p in "$a"/build-cache/* "$a"/build-cache/.[!.]*; do',
+        '[ -d "$p" ] && [ ! -L "$p" ] && qbunowned "$p" || continue;',
+        `i=0; qbidle "$p" ${minutes(cacheIdleMinutes)} && i=1;`,
+        `printf 'QBSC\\t%s\\t%s\\t%s\\n' "$aid" "$i" "\${p#"$a"/}"; printf '%s\\n' "$p" >> "$tf";`,
+        'done;',
       ]
     : []
   const measure = sizes
@@ -519,6 +651,7 @@ function remoteUsageScanScript(id: string, sizes: boolean, total: boolean): stri
     `ws="$HOME/.quimby/workspaces/"${sq(id)};`,
     `[ -d "$ws" ] || { printf 'QBGONE\\n'; exit 0; };`,
     ...(sizes ? ['tf=$(mktemp 2>/dev/null || echo "/tmp/qbdu.$$"); : > "$tf";'] : []),
+    ...(sizes ? [STRAY_CACHE_FUNCTIONS] : []),
     'mt() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; };',
     'for a in "$ws"/.quimby/agents/*; do',
     '[ -d "$a" ] || continue; aid=${a##*/}; r="$a/repo"; t=0;',
@@ -532,6 +665,7 @@ function remoteUsageScanScript(id: string, sizes: boolean, total: boolean): stri
     'if s=$(git -C "$r" status --porcelain 2>/dev/null); then d=$(printf "%s\\n" "$s" | grep -c . || true); fi;',
     ...ignoredDirs,
     'fi;',
+    ...strayCaches,
     // The agent's name lives in host state on the machine that owns it; the copy rendered into its
     // instructions is the host's only record, and lets an unclaimed workspace still read as names.
     `nm=$(sed -n '1s/^You are \\*\\*\\([^*]*\\)\\*\\*.*/\\1/p' "$a/CLAUDE.md" "$a/AGENTS.md" 2>/dev/null | head -n 1);`,
@@ -554,3 +688,32 @@ const PROTECTED_SEGMENTS = [
 ]
 
 const DEFAULT_MIN_FREE_PERCENT = 10
+
+const DEFAULT_CACHE_IDLE_MINUTES = 24 * 60
+
+// Shared by the scan and the delete so the two cannot disagree about what a cache is.
+//
+// qbcache: the directory carries a build tool's own signature — cargo's tag plus its toolchain
+// record, or a zig cache, whose `o/` holds nothing but 32-hex-digit entries. An agent picks the name
+// and the place; it does not pick these.
+// qbdeclared: a direct child of build-cache/, the directory agents are told holds only such things.
+// qbunowned: no repository inside, and nothing in it tracked by an enclosing one.
+// qbidle: no file written within N minutes. Reads are invisible to it: a binary still being run from
+// an old cache has to be rebuilt.
+const STRAY_CACHE_FUNCTIONS = [
+  'qbcache() { if [ -f "$1/CACHEDIR.TAG" ] && [ -f "$1/.rustc_info.json" ]; then return 0; fi;',
+  '[ -d "$1/o" ] && [ -d "$1/h" ] && { [ -d "$1/z" ] || [ -d "$1/tmp" ]; } || return 1;',
+  '[ -n "$(ls -A "$1/o" 2>/dev/null | head -n 1)" ] && ! ls -A "$1/o" | grep -qvE "^[0-9a-f]{32}$"; };',
+  'qbdeclared() { case "$1" in build-cache/*/*) return 1;; build-cache/?*) return 0;; esac; return 1; };',
+  'qbunowned() { [ -z "$(find "$1" -name .git -print 2>/dev/null </dev/null | head -n 1)" ] &&',
+  '[ -z "$(git -C "$1" ls-files 2>/dev/null </dev/null | head -n 1)" ]; };',
+  'qbidle() { [ "$2" -eq 0 ] || [ -z "$(find "$1" -type f -mmin "-$2" -print 2>/dev/null </dev/null | head -n 1)" ]; };',
+].join(' ')
+
+// The agent-side reader is `qa_cache_removed` in @quimbyhq/template's agent.sh. Written after each
+// removal rather than before the sweep, because a full disk may refuse the write until then. Trimmed
+// by rewriting in place: a rename would swap the inode under a sandbox's mount of this directory.
+const REMOVAL_LOG_FUNCTIONS = [
+  'qblog() { printf "%s\\t%s\\n" "$(date -u +%Y-%m-%dT%H:%MZ)" "$2" >> "$1/build-cache.log"; };',
+  'qbtrim() { [ -f "$1/build-cache.log" ] || return 0; t=$(tail -n 200 "$1/build-cache.log"); printf "%s\\n" "$t" > "$1/build-cache.log"; };',
+].join(' ')

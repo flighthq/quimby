@@ -32,6 +32,11 @@ vi.mock('@quimbyhq/runtimes', async (importOriginal) => ({
 const removeRemoteReclaimableDirs = vi.hoisted(() =>
   vi.fn(async (..._a: unknown[]) => ({ removed: ['target'], live: false })),
 )
+const removeRemoteStrayCaches = vi.hoisted(() =>
+  vi.fn(async (_l: unknown, _w: unknown, _a: unknown, paths: string[], _o?: unknown) => ({
+    removed: paths,
+  })),
+)
 
 vi.mock('@quimbyhq/git', async (importOriginal) => ({
   ...((await importOriginal()) as object),
@@ -58,6 +63,7 @@ vi.mock('@quimbyhq/workspace', async (importOriginal) => ({
   listRemoteLiveSessions,
   getRemoteDiskUsage,
   removeRemoteReclaimableDirs,
+  removeRemoteStrayCaches,
   listRemoteAgentIds,
   remoteSandboxShellRunner: () => async () => '',
   loadQuimbyConfig: vi.fn(async () => ({ hosts: { remote: { type: 'ssh', host: 'user@box' } } })),
@@ -83,6 +89,7 @@ beforeEach(() => {
   scanRemoteWorkspaceUsage.mockReset()
   scanRemoteWorkspaceUsage.mockImplementation(async (_loc: unknown, id: string) => quietUsage(id))
   removeRemoteReclaimableDirs.mockClear()
+  removeRemoteStrayCaches.mockClear()
   removeQuimbySandboxes.mockClear()
   listQuimbySandboxes.mockResolvedValue({ clis: [], sandboxes: [] })
   removeRemoteWorkspace.mockResolvedValue({ removed: true, sandboxes: NO_SANDBOXES })
@@ -367,6 +374,57 @@ describe('runStorageCleanRemoteCommand', () => {
     )
   })
 
+  it('cleans a live agent’s idle caches outside repo/, keeping its fresh ones and its clone', async () => {
+    scanRemoteWorkspaceUsage.mockResolvedValue({
+      id: 'w1',
+      present: true,
+      agents: [
+        agent({
+          live: true,
+          reclaimable: [{ path: 'target', sizeKb: 1024 }],
+          strayCaches: [
+            { path: 'old-target', sizeKb: 4096, idle: true },
+            { path: 't-target', sizeKb: 2048, idle: false },
+          ],
+        }),
+      ],
+    })
+    const { lines, restore } = captureLogs()
+    await runStorageCleanRemoteCommand({ args: { host: 'remote', force: true } })
+    restore()
+    expect(removeRemoteReclaimableDirs).not.toHaveBeenCalled()
+    expect(removeRemoteStrayCaches).toHaveBeenCalledWith(
+      expect.anything(),
+      'w1',
+      'abcdef1234',
+      ['old-target'],
+      { idleMinutes: 1440 },
+    )
+    const out = lines.join('\n')
+    expect(out).toContain('freed 4.0M, 3.0M in use (kept)')
+    expect(out).toContain('3.0M  skipped — live session')
+  })
+
+  it('counts only the caches the host confirmed removing', async () => {
+    scanRemoteWorkspaceUsage.mockResolvedValue({
+      id: 'w1',
+      present: true,
+      agents: [agent({ strayCaches: [{ path: 't-target', sizeKb: 2048, idle: true }] })],
+    })
+    removeRemoteStrayCaches.mockResolvedValueOnce({ removed: [] })
+    const { lines, restore } = captureLogs()
+    await runStorageCleanRemoteCommand({ args: { host: 'remote', force: true } })
+    restore()
+    expect(lines.join('\n')).toContain('skipped — changed since the scan')
+    expect(lines.join('\n')).toContain('Nothing deleted')
+  })
+
+  it('rejects an unparseable --cache-idle', async () => {
+    await expect(
+      runStorageCleanRemoteCommand({ args: { host: 'remote', 'cache-idle': 'soon' } }),
+    ).rejects.toThrow(/--cache-idle/)
+  })
+
   it('rejects an unparseable --min-idle', async () => {
     await expect(
       runStorageCleanRemoteCommand({ args: { host: 'remote', 'min-idle': 'soon' } }),
@@ -467,7 +525,7 @@ describe('runStorageCleanRemoteCommand', () => {
     restore()
     const out = lines.join('\n')
     expect(out).toContain('flight-rs-new [b20d2d32]  would free 2.0M')
-    expect(out).toContain('  builder4  2.0M  target 2.0M')
+    expect(out).toContain('  builder4  2.0M  repo/target 2.0M')
   })
 })
 

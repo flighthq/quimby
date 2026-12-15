@@ -36,6 +36,7 @@ import {
   remoteDiskWarning,
   remoteSandboxShellRunner,
   removeRemoteReclaimableDirs,
+  removeRemoteStrayCaches,
   removeRemoteWorkspace,
   removeStorageWorkspace,
   resolveRemoteWorkspaceId,
@@ -93,7 +94,7 @@ export default defineCommand({
       meta: {
         name: 'clean-remote',
         description:
-          'Reclaim git-ignored build output (target/, node_modules/, obj/, …) in remote agent clones — never work',
+          'Reclaim build output on a remote host — git-ignored directories in agent clones, and cargo/zig caches agents keep beside them — never work',
       },
       args: {
         host: {
@@ -110,6 +111,12 @@ export default defineCommand({
           default: '1h',
           description:
             'Skip agents active more recently than this, even with no live session (default 1h; 0 disables)',
+        },
+        'cache-idle': {
+          type: 'string',
+          default: '24h',
+          description:
+            'For an agent that is live or recently active, still clean build caches outside its repo/ that have not been written to for this long (default 24h)',
         },
         sandboxes: {
           type: 'boolean',
@@ -309,6 +316,7 @@ export async function runStorageCleanRemoteCommand({
     host: string
     id?: string
     'min-idle'?: string
+    'cache-idle'?: string
     'include-live'?: boolean
     sandboxes?: boolean
     force?: boolean
@@ -320,6 +328,13 @@ export async function runStorageCleanRemoteCommand({
   if (minIdleMs === null) {
     throw new QuimbyError(`--min-idle "${args['min-idle']}" is not a duration (try 1h, 30m, 0).`)
   }
+  const cacheIdleMs = parseDuration(args['cache-idle'] ?? '24h')
+  if (cacheIdleMs === null) {
+    throw new QuimbyError(
+      `--cache-idle "${args['cache-idle']}" is not a duration (try 24h, 12h, 2d).`,
+    )
+  }
+  const cacheIdleMinutes = Math.ceil(cacheIdleMs / 60_000)
   const { location, config, agentNames } = await resolveRemoteStorageContext(args.host)
   // Said first and said plainly: whether this run deletes anything is the one fact the reader must
   // not have to infer from the wording of the summary at the end.
@@ -360,13 +375,14 @@ export async function runStorageCleanRemoteCommand({
         sizes: true,
         total: false,
         liveSessions: overview.liveSessions,
+        cacheIdleMinutes,
       })
       let workspaceKb = 0
       let workspaceSkippedKb = 0
       const lines: string[] = []
       for (const agent of usage.agents) {
-        const kb = agent.reclaimable.reduce((sum, dir) => sum + dir.sizeKb, 0)
-        if (kb === 0) continue
+        const strays = agent.strayCaches ?? []
+        if (sumKb(agent.reclaimable) + sumKb(strays) === 0) continue
         const name = describeRemoteAgent(agent, agentNames)
         // An in-flight agent is never cleaned by default: not one with a session, and not one that
         // was active moments ago without one (a session that just ended, a build run some other
@@ -380,7 +396,7 @@ export async function runStorageCleanRemoteCommand({
             : recentMs !== undefined && recentMs < minIdleMs
               ? `active ${formatDuration(recentMs)} ago (--min-idle ${formatDuration(minIdleMs)})`
               : undefined
-        if (!skip && force) {
+        if (!skip && force && agent.reclaimable.length > 0) {
           // Re-checked on the host at the moment of deletion, so an agent that started since the
           // scan is still left alone.
           const { live } = await removeRemoteReclaimableDirs(
@@ -392,18 +408,40 @@ export async function runStorageCleanRemoteCommand({
           )
           if (live) skip = 'started a session during the sweep'
         }
-        if (skip) {
-          workspaceSkippedKb += kb
-          lines.push(`  ${name}  ${formatByteSizeKb(kb)}  skipped — ${skip}`)
-          continue
+        // A cache beside the clone is judged on its own age, not its agent's: a long-lived agent is
+        // always "in use", and sheltering every cache it ever made behind that is how a host fills.
+        let eligible = skip ? strays.filter((cache) => cache.idle) : strays
+        if (force && eligible.length > 0) {
+          const { removed } = await removeRemoteStrayCaches(
+            location,
+            workspace.id,
+            agent.id,
+            eligible.map((cache) => cache.path),
+            skip ? { idleMinutes: cacheIdleMinutes } : {},
+          )
+          eligible = eligible.filter((cache) => removed.includes(cache.path))
         }
-        const top = agent.reclaimable
-          .slice(0, 3)
-          .map((dir) => `${dir.path} ${formatByteSizeKb(dir.sizeKb)}`)
-          .join(', ')
-        const more = agent.reclaimable.length > 3 ? `, +${agent.reclaimable.length - 3} more` : ''
-        workspaceKb += kb
-        lines.push(`  ${name}  ${formatByteSizeKb(kb)}  ${top}${more}`)
+        const cleaned = [
+          ...(skip ? [] : agent.reclaimable.map((dir) => ({ ...dir, path: `repo/${dir.path}` }))),
+          ...eligible,
+        ].sort((a, b) => b.sizeKb - a.sizeKb)
+        const cleanedKb = sumKb(cleaned)
+        const keptKb = sumKb(agent.reclaimable) + sumKb(strays) - cleanedKb
+        workspaceKb += cleanedKb
+        workspaceSkippedKb += keptKb
+        if (cleaned.length > 0) {
+          const top = cleaned
+            .slice(0, 3)
+            .map((dir) => `${dir.path} ${formatByteSizeKb(dir.sizeKb)}`)
+            .join(', ')
+          const more = cleaned.length > 3 ? `, +${cleaned.length - 3} more` : ''
+          lines.push(`  ${name}  ${formatByteSizeKb(cleanedKb)}  ${top}${more}`)
+        }
+        if (keptKb > 0) {
+          lines.push(
+            `  ${name}  ${formatByteSizeKb(keptKb)}  skipped — ${skip ?? 'changed since the scan'}`,
+          )
+        }
       }
       return { workspace, workspaceKb, workspaceSkippedKb, lines }
     },
@@ -430,7 +468,7 @@ export async function runStorageCleanRemoteCommand({
     if (freedKb > 0) {
       logger.info(
         `Preview only — nothing was deleted. --force would delete ${formatByteSizeKb(freedKb)} of ` +
-          'build output: the git-ignored directories listed above (target/, node_modules/, …).',
+          'build output: the directories listed above (git-ignored ones in repo/, and build caches beside it).',
       )
       logger.info(
         'It keeps everything else: source files, commits, uncommitted changes, ignored files like ' +
@@ -950,3 +988,7 @@ const PROGRESS_TICK_MS = 2_500
 // When `list-remote` starts pointing at dormant lanes. A hint threshold, not a policy — the
 // sweep itself always takes an explicit --idle.
 const DORMANT_HINT_MS = 30 * 86_400_000
+
+function sumKb(dirs: ReadonlyArray<{ sizeKb: number }>): number {
+  return dirs.reduce((sum, dir) => sum + dir.sizeKb, 0)
+}
