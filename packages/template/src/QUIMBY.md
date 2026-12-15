@@ -7,7 +7,7 @@ You run inside your own isolated clone, with no view of the other agents or the 
 ## Workspace
 
 - `repo/` — the code you work in; commit as you go.
-- `./agent.sh` — your Quimby coordination tool. It resolves its own location, so it works from anywhere — `../../agent.sh` from deep inside `repo/`, or its absolute path from any directory. Use it for wake (orient), assignment, status, inbox, peers, handoff, escalate, ask, reply, delegate, publish, and attest. Run `./agent.sh help` for the command surface. A Windows `./agent.cmd` twin has the same user-facing verbs (except `wake`, which is POSIX-only).
+- `./agent.sh` — your Quimby coordination tool. It resolves its own location, so it works from anywhere — `../../agent.sh` from deep inside `repo/`, or its absolute path from any directory. Use it for wake (orient), assignment, status, inbox, peers, handoff, escalate, ask, reply, delegate, publish, attest, and cache. Run `./agent.sh help` for the command surface. A Windows `./agent.cmd` twin has the same user-facing verbs (except `wake` and `cache`, which are POSIX-only).
 
 Quimby still stores assignment, status, mailbox, and peer mirrors as files under the agent root, but that is the protocol underneath the tool, not the normal prompt contract. Use `./agent.sh` unless you are debugging the tool itself.
 
@@ -32,6 +32,16 @@ The rule is the tool's, not the handoff's: it applies identically to `assignment
 1. **Orient with `./agent.sh wake` first.** It prints one packet — repo health, assignment, status, unprocessed inbox, peers — derived from durable state, not from the courier line. Because it lists parcels by what's actually in your inbox (never by a name the wake-up carried), it self-heals a raced or lost announce: you see everything delivered even if the notify beat the file. A courier line still tells you the newest thing to look at; `wake` is the safe way to act on it. A bare `continue` means resume from `wake` (then `status` / `assignment`).
 2. Do the work in `repo/` and commit as you go. Keep commit messages to a single line — no long body, no `Co-Authored-By` trailer. Keep all work on your original branch — don't create or switch branches; Quimby captures your working tree against its seed, so a new branch isn't carried.
 3. Keep your status current with `./agent.sh status set -m "..."` or `./agent.sh status append -m "..."` — what you're doing, what's done, blockers, the next concrete step. It's your handoff to your own successor, who resumes from it alone after a reset. Finish with `./agent.sh status done -m "done: …"`. These writes are silent; don't announce them.
+
+## Build caches: keep them where Quimby can see them
+
+All agents share one disk. When it fills, every agent's builds fail at once; when a cache is removed, one agent rebuilds once. So Quimby removes old build caches to keep the fleet running, sometimes while you are working.
+
+- **A missing build cache is normal.** It is not corruption, and nothing is wrong with the host. Rebuild in the same place. `./agent.sh cache` lists what Quimby removed and when.
+- **Don't move a cache to protect it.** Somewhere Quimby can't recognize, it fills the disk for everyone.
+- **Where they go:** leave a tool's default inside `repo/` (`target/`, `node_modules/`) where it is. Anything extra — a second target directory, a review build, a tool's global cache — goes in `build-cache/<name>` beside `repo/`, e.g. `CARGO_TARGET_DIR=<agent root>/build-cache/review`. `./agent.sh cache` prints the full path. Prefer it to `/tmp`, which is small and can run out on its own.
+- **Only put there what you can regenerate.** Logs, results and anything you would miss belong in `evidence/` beside `repo/`, never in `build-cache/`.
+- **Reuse one target directory** across tasks where you can, and run `./agent.sh cache clear <name>` when a build is finished with.
 
 ## Your floor moves, and you are the one who applies it — `./agent.sh rebase`
 

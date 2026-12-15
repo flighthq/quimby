@@ -787,6 +787,54 @@ describe('renderAgentScript', () => {
 // `--all` was added to make a 300-parcel backlog clearable, and agents immediately used it as a
 // reflex: process one parcel, close everything, then correctly report that messages were missing.
 // Closing is a claim that you are finished with something, which you cannot be if you never read it.
+describe('renderAgentScript build cache', () => {
+  // The line format is written by @quimbyhq/workspace's removeRemoteStrayCaches.
+  const LOG = '2026-12-15T16:50Z\trepo/target\n2026-12-15T16:51Z\tmy work/t-target\n'
+
+  function stderrOf(root: string, args: string): string {
+    return execFileSync('sh', ['-c', `sh ./agent.sh ${args} 2>&1 >/dev/null`], {
+      cwd: root,
+      encoding: 'utf-8',
+    })
+  }
+
+  it('explains a host removal once per sweep, and says it is not corruption', () => {
+    const root = makeAgentWorkspace()
+    expect(stderrOf(root, 'status')).toBe('')
+    writeFileSync(join(root, 'build-cache.log'), LOG)
+    expect(stderrOf(root, 'status')).toContain('routine, not corruption')
+    expect(stderrOf(root, 'status')).toBe('')
+    writeFileSync(join(root, 'build-cache.log'), `${LOG}2026-12-16T09:00Z\tlater\n`)
+    expect(stderrOf(root, 'status')).toContain('Quimby removed old build caches')
+  })
+
+  it('lists the removals in wake, for a context that never saw the notice', () => {
+    const root = makeAgentWorkspace()
+    writeFileSync(join(root, 'build-cache.log'), LOG)
+    runSh(root, ['status'])
+    expect(runSh(root, ['wake'])).toContain('2026-12-15T16:51Z  my work/t-target')
+  })
+
+  it('creates and prints the cache directory, and clears only what it is told to', () => {
+    const root = makeAgentWorkspace()
+    expect(runSh(root, ['cache'])).toContain(join(root, 'build-cache'))
+    for (const name of ['a', 'b', '.hidden']) mkdirSync(join(root, 'build-cache', name))
+    runSh(root, ['cache', 'clear', 'a'])
+    expect(existsSync(join(root, 'build-cache/a'))).toBe(false)
+    expect(existsSync(join(root, 'build-cache/b'))).toBe(true)
+    for (const bad of ['../repo', '..', '']) {
+      expect(runShFail(root, ['cache', 'clear', bad]).stderr).toContain('not paths')
+    }
+    runSh(root, ['cache', 'clear'])
+    expect(existsSync(join(root, 'build-cache/b'))).toBe(false)
+    expect(existsSync(join(root, 'build-cache/.hidden'))).toBe(false)
+    expect(existsSync(join(root, 'repo/f.txt'))).toBe(true)
+  })
+})
+
+// Parcels closed before the opened-gate existed sit in `in/processed` unread, and nothing announces
+// them: the host reminder sweep watches only `in/received`. Without a way to see, read, and restore
+// them they are invisible from every direction.
 describe('renderAgentScript bulk inbox close', () => {
   const posix = process.platform !== 'win32'
 
@@ -844,9 +892,9 @@ describe('renderAgentScript bulk inbox close', () => {
   })
 })
 
-// Parcels closed before the opened-gate existed sit in `in/processed` unread, and nothing announces
-// them: the host reminder sweep watches only `in/received`. Without a way to see, read, and restore
-// them they are invisible from every direction.
+// A parcel is cumulative since quimby/seed, so a sender who believes it is handing over one commit
+// can hand over six — the rest being work that already landed, one of which can silently revert a
+// closed decision. The tool already knows the range; these pin that it says so.
 describe('renderAgentScript buried parcel recovery', () => {
   const posix = process.platform !== 'win32'
 
@@ -900,9 +948,9 @@ describe('renderAgentScript buried parcel recovery', () => {
   })
 })
 
-// A parcel is cumulative since quimby/seed, so a sender who believes it is handing over one commit
-// can hand over six — the rest being work that already landed, one of which can silently revert a
-// closed decision. The tool already knows the range; these pin that it says so.
+// A bare refusal plus a large dirty count is what drives an agent to `git checkout .` — the one
+// action the refusal exists to prevent. It cannot know which edits are the agent's, but it can name
+// the ones the incoming base also touches, where discarding is a silent revert.
 describe('renderAgentScript carry summary', () => {
   it('names the commit count and range the parcel actually carries', () => {
     const root = makeAgentWorkspace()
@@ -973,9 +1021,6 @@ describe('renderAgentScript carry summary', () => {
   })
 })
 
-// A bare refusal plus a large dirty count is what drives an agent to `git checkout .` — the one
-// action the refusal exists to prevent. It cannot know which edits are the agent's, but it can name
-// the ones the incoming base also touches, where discarding is a silent revert.
 describe('renderAgentScript dirty-tree report', () => {
   it('names the uncommitted files rather than only refusing', () => {
     const root = makeAgentWorkspace()
