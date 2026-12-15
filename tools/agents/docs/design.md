@@ -236,7 +236,7 @@ An SSH host is where a fleet lives, so it is where disk fills — and it fills w
 
 - **Notice.** `storage.minFree` (default `10%`, or an absolute size like `100G`) is the free space a host should keep. Below it, an SSH launch warns once per host per command, and a running `quimby serve` reads `df` every 30 minutes and warns on the transition (and says when it recovers). Warn-only, like `pool.maxLive`.
 - **Identify.** `quimby storage list-remote --host <alias>` prints the host's disk, then each workspace as it is measured — named by its repository and a short id (`flight-rs-new [b20d2d32]`), its agents by name: who owns it on this machine (`active` / `claimed` / `claimed, project gone` / `unclaimed here`), live sessions, last activity (newest of each agent's status/assignment/transcript writes and last commit), **unlanded work** (commits since seed plus dirty files — what would be lost), and total size with its build-output share split out.
-- **Clean, in two strengths.** `storage clean-remote` deletes git-ignored **directories** in agent clones and nothing else, and leaves in-flight agents alone — live, active within `--min-idle` (1h), or started mid-sweep (re-checked at deletion) — so it reclaims the bulk without ending or losing anything; `--sandboxes` also removes orphaned runtime sandboxes. `storage prune-remote --idle/--gone/--unclaimed` removes whole dormant workspaces, but a candidate that is live, holds unlanded work, or has an unreadable agent repo is listed as _kept_, never removed; deleting one of those takes naming it to `remove-remote … --discard-work`.
+- **Clean, in two strengths.** `storage clean-remote` deletes git-ignored **directories** in agent clones, plus cargo/zig caches agents keep beside the clone (recognized by the build tool's own marker files, and judged by each cache's own age — `--cache-idle`, 24h — so a long-lived agent does not shelter every cache it ever made). In the clone it leaves in-flight agents alone — live, active within `--min-idle` (1h), or started mid-sweep (re-checked at deletion) — so it reclaims the bulk without ending or losing anything; `--sandboxes` also removes orphaned runtime sandboxes. `storage prune-remote --idle/--gone/--unclaimed` removes whole dormant workspaces, but a candidate that is live, holds unlanded work, or has an unreadable agent repo is listed as _kept_, never removed; deleting one of those takes naming it to `remove-remote … --discard-work`.
 
 ## CLI Surface
 
@@ -502,6 +502,7 @@ agent.sh publish <recipient>          # publish a parcel drafted with --draft
 agent.sh inbox [list | show <p> | done <p> | reopen <p>]  # list / read / mark-processed / restore
 agent.sh attest --command CMD --result pass|fail [--summary S]   # append a quimby-attest block, atCommit auto-filled from HEAD
 agent.sh peers [name]                 # list peer status mirrors, or read one
+agent.sh cache [show | clear [name]]  # where build caches go, what the host removed, and clearing them
 agent.sh rebase                       # apply the delivered base (quimby/base); refuses on a dirty tree
 ```
 
