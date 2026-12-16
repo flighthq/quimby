@@ -29,9 +29,23 @@ const CLEAR_COMMAND = '/clear'
 // typed, or the nudge text races into the still-open `/clear` prompt.
 const CLEAR_SETTLE_MS = 600
 
-// Some agent TUIs need a short beat after literal text arrives before Enter is read as
-// submission rather than just another line-editing event.
-const SUBMIT_SETTLE_MS = 150
+// Codex reads fast-arriving text as a paste, and an Enter it handles within 120ms of the last
+// character becomes a newline in the draft instead of submitting it. That clock runs on when Codex
+// *processes* each key, not when tmux sent it, so a busy host eats into this gap. No fixed delay is
+// therefore enough on its own; the check after Enter is what makes submission reliable.
+const SUBMIT_SETTLE_MS = 300
+
+// After Enter, how long to let the TUI redraw before checking the text left its input box, and how
+// many more times to press Enter while it has not. Each wait also outlasts Codex's paste window.
+const SUBMIT_CHECK_MS = 500
+const SUBMIT_RETRIES = 4
+
+// Rows read up to and including the cursor's when looking for an unsubmitted draft: enough for a
+// tail that wrapped, plus the empty row a swallowed Enter leaves under it.
+const DRAFT_ROWS_ABOVE_CURSOR = 3
+
+// Printed by the remote nudge command when every retry left the text unsubmitted.
+const UNSUBMITTED_MARKER = 'quimby-nudge-unsubmitted'
 
 // Every local tmux call is a control-socket round trip that returns in milliseconds — except when
 // it doesn't. `send-keys` into a pane whose mode opens a prompt blocks until a human answers it
@@ -280,9 +294,11 @@ export async function nudgeAgentSession(opts: {
   }
 
   try {
+    let submitted: boolean
     if (isSSH(agent.location)) {
       const transport = getSSHTransport(agent.location)
-      await transport.exec(buildRemoteNudgeCommand(session, message, Boolean(clear)))
+      const out = await transport.exec(buildRemoteNudgeCommand(session, message, Boolean(clear)))
+      submitted = !String(out ?? '').includes(UNSUBMITTED_MARKER)
     } else {
       // Guard the dashboard hazard: if this command is itself running inside the quimby tmux
       // server and the target session's active pane is the very pane we're in, send-keys would
@@ -303,7 +319,11 @@ export async function nudgeAgentSession(opts: {
         await sendKeysLocal(session, CLEAR_COMMAND)
         await delay(CLEAR_SETTLE_MS)
       }
-      await sendKeysLocal(session, message)
+      submitted = await sendKeysLocal(session, message)
+    }
+    if (!submitted) {
+      reporter.warn(unsubmittedWarning(displayName))
+      return 'sent'
     }
     const cleared = clear ? ' (cleared context first)' : ''
     reporter.success(`Nudged "${displayName}" in tmux session "${session}"${cleared}`)
@@ -359,13 +379,10 @@ async function nudgeWindowInSession(
   const target = `${session}:=${windowName}`
   try {
     await cancelPaneMode(target)
-    await execa('tmux', [...TMUX, 'send-keys', '-t', target, '-l', text], {
-      timeout: TMUX_EXEC_TIMEOUT_MS,
-    })
-    await delay(SUBMIT_SETTLE_MS)
-    await execa('tmux', [...TMUX, 'send-keys', '-t', target, 'Enter'], {
-      timeout: TMUX_EXEC_TIMEOUT_MS,
-    })
+    if (!(await sendKeysLocal(target, text))) {
+      reporter.warn(unsubmittedWarning(windowName))
+      return true
+    }
     reporter.success(`Nudged "${windowName}" in dashboard "${session}"`)
     return true
   } catch {
@@ -390,21 +407,87 @@ export function buildRemoteNudgeCommand(session: string, text: string, clear: bo
   return `${TMUX_CMD} has-session -t ${sq(session)} 2>/dev/null && { ${remoteCancelPaneMode(session)}; ${inject}; }`
 }
 
-// Two send-keys as a shell fragment (for SSH transport): `-l` types the literal text
-// (no key-name parsing), then a separate Enter submits it to the agent's prompt.
-function sendKeysInject(session: string, text: string): string {
-  return `${TMUX_CMD} send-keys -t ${sq(session)} -l ${sq(text)} && sleep ${SUBMIT_SETTLE_MS / 1000} && ${TMUX_CMD} send-keys -t ${sq(session)} Enter`
+/**
+ * The end of `text` to look for in the pane when deciding whether it is still an unsubmitted draft,
+ * with whitespace removed because the TUI wraps it wherever it likes. ASCII only: tmux prints other
+ * characters as `_` under a non-UTF-8 locale, which a bare `ssh host cmd` often has. Null when what
+ * is left is too short to identify, in which case the check is skipped.
+ */
+export function getNudgeDraftTail(text: string): string | null {
+  const tail = /[\x21-\x7e]*$/.exec(text.replace(/\s+/g, ''))?.[0].slice(-40) ?? ''
+  return tail.length >= 4 ? tail : null
 }
 
-// The local twin of `sendKeysInject`: type the literal text, then submit with Enter.
-async function sendKeysLocal(session: string, text: string): Promise<void> {
-  await execa('tmux', [...TMUX, 'send-keys', '-t', session, '-l', text], {
+// Types the literal text (`-l`: no key-name parsing), then submits it with a separate Enter, as a
+// shell fragment for SSH transport. Enter is repeated only while the pane still shows the text
+// ending at the cursor, so it does not answer a prompt that opened after a successful submit. If
+// the TUI is too slow to redraw in time, the spare Enter lands in an empty input box.
+function sendKeysInject(session: string, text: string): string {
+  const target = sq(session)
+  const enter = `${TMUX_CMD} send-keys -t ${target} Enter`
+  const type = `${TMUX_CMD} send-keys -t ${target} -l ${sq(text)} && sleep ${SUBMIT_SETTLE_MS / 1000} && ${enter}`
+  const tail = getNudgeDraftTail(text)
+  if (tail === null) return type
+  const attempts = Array.from({ length: SUBMIT_RETRIES + 1 }, (_, i) => i).join(' ')
+  return (
+    `${type} && for qb_i in ${attempts}; do sleep ${SUBMIT_CHECK_MS / 1000}; ` +
+    `qb_y=$(${TMUX_CMD} display-message -p -t ${target} '#{cursor_y}') || break; ` +
+    `qb_s=$((qb_y - ${DRAFT_ROWS_ABOVE_CURSOR})); [ "$qb_s" -ge 0 ] || qb_s=0; ` +
+    `case "$(${TMUX_CMD} capture-pane -p -t ${target} -S "$qb_s" -E "$qb_y" | tr -d '[:space:]')" in ` +
+    `*${sq(tail)}) ;; *) break ;; esac; ` +
+    `if [ "$qb_i" -eq ${SUBMIT_RETRIES} ]; then echo ${UNSUBMITTED_MARKER}; else ${enter}; fi; done`
+  )
+}
+
+// The local twin of `sendKeysInject`. Resolves false when the text was typed but every Enter left
+// it sitting in the input box.
+async function sendKeysLocal(target: string, text: string): Promise<boolean> {
+  const enter = () =>
+    execa('tmux', [...TMUX, 'send-keys', '-t', target, 'Enter'], { timeout: TMUX_EXEC_TIMEOUT_MS })
+  await execa('tmux', [...TMUX, 'send-keys', '-t', target, '-l', text], {
     timeout: TMUX_EXEC_TIMEOUT_MS,
   })
   await delay(SUBMIT_SETTLE_MS)
-  await execa('tmux', [...TMUX, 'send-keys', '-t', session, 'Enter'], {
-    timeout: TMUX_EXEC_TIMEOUT_MS,
-  })
+  await enter()
+  const tail = getNudgeDraftTail(text)
+  if (tail === null) return true
+  for (let retry = 0; ; retry++) {
+    await delay(SUBMIT_CHECK_MS)
+    if (!(await hasUnsubmittedDraft(target, tail))) return true
+    if (retry === SUBMIT_RETRIES) return false
+    await enter()
+  }
+}
+
+// Whether the pane's text up to the cursor row still ends with the nudge. Once submitted, the
+// cursor sits in an empty prompt, so the same words in the transcript above never match. A failed
+// probe reads as submitted: the text was typed, and a blind extra Enter is the riskier guess.
+async function hasUnsubmittedDraft(target: string, tail: string): Promise<boolean> {
+  try {
+    const cursor = await execa(
+      'tmux',
+      [...TMUX, 'display-message', '-p', '-t', target, '#{cursor_y}'],
+      { timeout: TMUX_EXEC_TIMEOUT_MS },
+    )
+    const row = Number.parseInt(cursor.stdout, 10)
+    if (Number.isNaN(row)) return false
+    const start = Math.max(0, row - DRAFT_ROWS_ABOVE_CURSOR)
+    const { stdout } = await execa(
+      'tmux',
+      [...TMUX, 'capture-pane', '-p', '-t', target, '-S', String(start), '-E', String(row)],
+      { timeout: TMUX_EXEC_TIMEOUT_MS },
+    )
+    return stdout.replace(/\s+/g, '').endsWith(tail)
+  } catch {
+    return false
+  }
+}
+
+function unsubmittedWarning(displayName: string): string {
+  return (
+    `Typed the nudge into "${displayName}", but it is still in the input box after ` +
+    `${SUBMIT_RETRIES + 1} tries at Enter. Press Enter there to send it.`
+  )
 }
 
 /**

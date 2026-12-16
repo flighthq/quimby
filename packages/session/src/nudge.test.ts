@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   buildRemoteNudgeCommand,
+  getNudgeDraftTail,
   hasAgentSession,
   nudgeAgentSession,
   shouldHoldNudge,
@@ -77,7 +78,7 @@ describe('buildRemoteNudgeCommand', () => {
     const cmd = buildRemoteNudgeCommand('qb-sess', 'continue', false)
     expect(cmd).toContain(`has-session -t ${sq('qb-sess')}`)
     expect(cmd).toContain(`send-keys -t ${sq('qb-sess')} -l ${sq('continue')}`)
-    expect(cmd).toContain('sleep 0.15')
+    expect(cmd).toContain('sleep 0.3')
     expect(cmd).toContain('Enter')
   })
 
@@ -85,7 +86,7 @@ describe('buildRemoteNudgeCommand', () => {
     const cmd = buildRemoteNudgeCommand('s', 'go', false)
     expect(cmd).not.toContain('/clear')
     expect(cmd).not.toContain('sleep 0.6')
-    expect(cmd).toContain('sleep 0.15')
+    expect(cmd).toContain('sleep 0.3')
   })
 
   it('types /clear with a settle beat before the nudge when clear is true', () => {
@@ -93,7 +94,7 @@ describe('buildRemoteNudgeCommand', () => {
     const clearAt = cmd.indexOf(sq('/clear'))
     const sleepAt = cmd.indexOf('sleep 0.6')
     const goAt = cmd.lastIndexOf(sq('go'))
-    const submitSleepAt = cmd.lastIndexOf('sleep 0.15')
+    const submitSleepAt = cmd.lastIndexOf('sleep 0.3')
     expect(clearAt).toBeGreaterThanOrEqual(0)
     // /clear is sent, then a sleep, then the nudge text — in that order
     expect(clearAt).toBeLessThan(sleepAt)
@@ -113,6 +114,18 @@ describe('buildRemoteNudgeCommand', () => {
   it('single-quotes text with spaces and quotes so the remote shell keeps it literal', () => {
     const cmd = buildRemoteNudgeCommand('s', "it's a test", false)
     expect(cmd).toContain(`-l ${sq("it's a test")}`)
+  })
+})
+
+describe('getNudgeDraftTail', () => {
+  it('drops whitespace and anything up to the last non-ASCII character', () => {
+    expect(getNudgeDraftTail('quimby · parcel a from b · 12-16 13:22')).toBe('12-1613:22')
+    expect(getNudgeDraftTail('please  continue')).toBe('pleasecontinue')
+  })
+
+  it('is null when too little is left to identify the text', () => {
+    expect(getNudgeDraftTail('y')).toBeNull()
+    expect(getNudgeDraftTail('done ✓')).toBeNull()
   })
 })
 
@@ -211,6 +224,56 @@ describe('nudgeAgentSession', () => {
       argvs.findIndex((a) => a.includes('Enter')),
     )
     expect(events.some((e) => e.level === 'success')).toBe(true)
+  })
+
+  // Codex turns an Enter that lands too soon after the text into a newline, leaving the draft typed
+  // but unsent. The pane shows the text above an empty cursor row until an Enter goes through.
+  function mockPane(screens: string[]): () => number {
+    execa.mockImplementation(async (_cmd: string, args: string[]) => {
+      if (args.includes('#{cursor_y}')) return { stdout: '9' }
+      if (args.includes('capture-pane')) {
+        return { stdout: screens.length > 1 ? screens.shift() : screens[0] }
+      }
+      return {}
+    })
+    return () => execa.mock.calls.filter((c) => (c[1] as string[]).includes('Enter')).length
+  }
+
+  it('presses Enter again while the text is still in the input box, then stops', async () => {
+    const enters = mockPane(['› please go\n  now\n\n', '› please go now\n\n\n› Ask Codex'])
+    const { reporter, events } = collectingReporter()
+    await nudgeAgentSession({
+      agent: localWithTmux,
+      displayName: 'reviewer',
+      text: 'please go now',
+      reporter,
+    })
+    expect(enters()).toBe(2)
+    expect(events.some((e) => e.level === 'success')).toBe(true)
+  })
+
+  it('does not press Enter again once the text was submitted', async () => {
+    const enters = mockPane(['› please go now\n\n\n› Ask Codex'])
+    await nudgeAgentSession({
+      agent: localWithTmux,
+      displayName: 'reviewer',
+      text: 'please go now',
+    })
+    expect(enters()).toBe(1)
+  })
+
+  it('gives up with a warning instead of claiming success when Enter never goes through', async () => {
+    const enters = mockPane(['› please go now'])
+    const { reporter, events } = collectingReporter()
+    await nudgeAgentSession({
+      agent: localWithTmux,
+      displayName: 'reviewer',
+      text: 'please go now',
+      reporter,
+    })
+    expect(enters()).toBe(5)
+    expect(events.some((e) => e.level === 'success')).toBe(false)
+    expect(events.find((e) => e.level === 'warn')?.message).toContain('still in the input box')
   })
 
   it('cancels any pane mode before typing, so a scrolled-up (copy-mode) pane still gets the nudge', async () => {
