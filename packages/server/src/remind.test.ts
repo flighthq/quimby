@@ -1,7 +1,7 @@
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 
-import { getAgentHandoffInReceivedDir } from '@quimbyhq/paths'
+import { getAgentHandoffInOpenedLedgerPath, getAgentHandoffInReceivedDir } from '@quimbyhq/paths'
 import { collectingReporter, silentReporter } from '@quimbyhq/reporter'
 import type { QuimbyState } from '@quimbyhq/types'
 import { join } from 'pathe'
@@ -35,6 +35,14 @@ async function giveInbox(...parcels: string[]): Promise<void> {
   for (const p of parcels) {
     await mkdir(join(getAgentHandoffInReceivedDir(dir, 'review-id'), p), { recursive: true })
   }
+}
+
+// Record parcels as opened, the way `agent.sh inbox show` does.
+async function markOpened(...parcels: string[]): Promise<void> {
+  await writeFile(
+    getAgentHandoffInOpenedLedgerPath(dir, 'review-id'),
+    parcels.map((p) => `${p}\n`).join(''),
+  )
 }
 
 /**
@@ -76,7 +84,9 @@ describe('remindUnreadInboxes', () => {
     const tracker = await sightedTracker()
     await remindUnreadInboxes(dir, stateWith(), tracker, FIRST_ELIGIBLE, reporter)
     expect(nudgeAgentSession).toHaveBeenCalledWith(
-      expect.objectContaining({ courier: 'parcel builder-a1 unprocessed in your inbox' }),
+      expect.objectContaining({
+        courier: 'parcel builder-a1 unread in your inbox — `./agent.sh inbox show builder-a1`',
+      }),
     )
   })
 
@@ -228,7 +238,42 @@ describe('remindUnreadInboxes on a backlog', () => {
     await remindUnreadInboxes(dir, stateWith(), tracker, REMIND_INTERVAL_MS + 1, silentReporter, {})
     const courier = nudgeAgentSession.mock.calls[0][0] as unknown as { courier: string }
     expect(courier.courier).toContain('1 new parcel(s) since I last told you')
-    expect(courier.courier).toContain('3 unprocessed in total')
+    expect(courier.courier).toContain('3 unread in total')
+  })
+
+  // An agent that read a parcel and chose to leave it open was re-told about it every interval,
+  // and spent tokens on each reminder saying it already knew. Opened is out of scope.
+  it('does not remind about a parcel the agent has opened but left in its tray', async () => {
+    await giveInbox('builder-a1')
+    await markOpened('builder-a1')
+    const tracker = await sightedTracker()
+    await remindUnreadInboxes(dir, stateWith(), tracker, FIRST_ELIGIBLE, silentReporter)
+    expect(nudgeAgentSession).not.toHaveBeenCalled()
+    expect(tracker.seen.has('review')).toBe(false)
+  })
+
+  it('counts only the unopened parcels when a tray holds both', async () => {
+    await giveInbox('read-1', 'unread-2')
+    await markOpened('read-1')
+    const tracker = await sightedTracker()
+    await remindUnreadInboxes(dir, stateWith(), tracker, FIRST_ELIGIBLE, silentReporter)
+    const courier = nudgeAgentSession.mock.calls[0][0] as unknown as { courier: string }
+    expect(courier.courier).toContain('parcel unread-2 unread in your inbox')
+  })
+
+  it('treats opening a parcel as progress, so the give-up cap resets', async () => {
+    await giveInbox('a-1', 'b-2')
+    await markOpened('a-1')
+    const tracker = createInboxReminderTracker()
+    // capped, but a-1 has since been OPENED (still in the tray): that is the agent reading its mail
+    tracker.seen.set('review', {
+      signature: 'a-1,b-2',
+      remindedAt: 0,
+      count: MAX_REMINDERS,
+      known: ['a-1', 'b-2'],
+    })
+    await remindUnreadInboxes(dir, stateWith(), tracker, REMIND_INTERVAL_MS + 1, silentReporter, {})
+    expect(nudgeAgentSession).toHaveBeenCalled()
   })
 
   it('gives up on a tray that never drains, even as new parcels arrive', async () => {

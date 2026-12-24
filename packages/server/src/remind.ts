@@ -1,5 +1,7 @@
+import { readFile } from 'node:fs/promises'
+
 import { readInboxParcelNames } from '@quimbyhq/handoff'
-import { remoteAgentHandoffInReceivedDir } from '@quimbyhq/paths'
+import { getAgentHandoffInOpenedLedgerPath, remoteAgentHandoffInReceivedDir } from '@quimbyhq/paths'
 import type { Reporter } from '@quimbyhq/reporter'
 import { silentReporter } from '@quimbyhq/reporter'
 import { getAgentSessionState, nudgeAgentSession } from '@quimbyhq/session'
@@ -50,6 +52,14 @@ export function noteInboxDelivery(tracker: InboxReminderTracker, name: string, n
 
 /**
  * Re-announce parcels an idle agent still hasn't read — the safety net for an unattended fleet.
+ *
+ * "Read" means OPENED: a parcel the agent has shown with `inbox show` (or closed by name) is out of
+ * scope even while it sits in `received/`. The sweep used to count everything not yet marked done,
+ * and that is a different population: an agent that read a parcel and deliberately left it open —
+ * "keeping that open while the long build runs" — was re-told about it every interval, and spent
+ * tokens on each reminder explaining that it already knew. A parcel nobody opened is the case this
+ * net exists for; one already read is the agent's to manage, and `./agent.sh wake` lists it after
+ * any context reset anyway.
  *
  * Delivery is durable but the *wake* is not: a nudge can be lost to a dead session, a send-keys
  * failure, a coalesce that fired while the agent was mid-restart, or simply a parcel that never
@@ -117,7 +127,7 @@ export async function remindUnreadInboxes(
     // bound cannot depend on what arrived in the meantime.
     if (!retryingHold && now - previous.remindedAt < REMIND_INTERVAL_MS) continue
 
-    // The give-up CAP keys on DRAINAGE: did the agent process anything it already knew about?
+    // The give-up CAP keys on DRAINAGE: did the agent open or process anything it already knew about?
     // Keying it on an unchanged signature meant a single new arrival reset the counter, so an agent
     // that never marks anything processed was poked forever while its tray only grew — which is
     // exactly the state a 300-parcel backlog produces, and why agents started answering "same
@@ -145,10 +155,8 @@ export async function remindUnreadInboxes(
     const outcome = await nudgeAgentSession({
       agent,
       displayName: name,
-      // "unprocessed", never "unread": the tray holds everything not yet marked done, INCLUDING
-      // parcels the agent has read. Telling an agent it has 374 unread items it knows it has read
-      // is false from where it sits, and a claim it can dismiss. Naming what is NEW since the last
-      // reminder is the part it cannot already know.
+      // Only parcels the agent never opened are counted, so "unread" is literally true from where it
+      // sits. Naming what is NEW since the last reminder is the part it cannot already know.
       courier: reminderCourier(unread, previous.known),
       whenFocused: resolveAgentFocusPolicy(config, state, name),
       focusGraceSeconds: getFocusGraceSeconds(config),
@@ -175,15 +183,15 @@ export async function remindUnreadInboxes(
     if (outcome !== 'sent') continue
 
     // Counts a delivered reminder that the agent did NOT act on. Resetting only when it actually
-    // processed something is what lets the sweep give up on a tray nobody is draining.
+    // opened or processed something is what lets the sweep give up on a tray nobody is reading.
     const count = drained ? 1 : previous.count + 1
     tracker.seen.set(name, { signature, remindedAt: now, count, known: unread })
 
     if (count >= MAX_REMINDERS) {
       reporter.warn(
-        `[remind] "${name}" has not processed anything across ${count} reminders and is holding ` +
-          `${unread.length} parcel(s). No further reminders until it drains some. If the tray is ` +
-          'simply too deep to clear one at a time, `./agent.sh inbox done --all` empties it.',
+        `[remind] "${name}" has not opened anything across ${count} reminders and is holding ` +
+          `${unread.length} unread parcel(s). No further reminders until it reads some. Parcels it ` +
+          'has no use for can be closed by name with `./agent.sh inbox done <parcel>`.',
       )
     }
   }
@@ -195,17 +203,16 @@ export async function remindUnreadInboxes(
  */
 function reminderCourier(unread: readonly string[], known: readonly string[]): string {
   const fresh = unread.filter((p) => !known.includes(p))
-  if (unread.length === 1) return `parcel ${unread[0]} unprocessed in your inbox`
+  if (unread.length === 1) {
+    return `parcel ${unread[0]} unread in your inbox — \`./agent.sh inbox show ${unread[0]}\``
+  }
   if (fresh.length > 0 && fresh.length < unread.length) {
     return (
-      `${fresh.length} new parcel(s) since I last told you (${unread.length} unprocessed in total) — ` +
-      '`./agent.sh inbox` to triage, `inbox done --all` to clear the rest'
+      `${fresh.length} new parcel(s) since I last told you (${unread.length} unread in total) — ` +
+      '`./agent.sh inbox` to triage'
     )
   }
-  return (
-    `${unread.length} unprocessed parcels in your inbox — \`./agent.sh inbox\` to triage, ` +
-    '`inbox done --all` to clear them'
-  )
+  return `${unread.length} unread parcels in your inbox — \`./agent.sh inbox\` to triage`
 }
 
 /** How long an unread inbox sits before the sweep re-announces it. */
@@ -214,22 +221,38 @@ export const REMIND_INTERVAL_MS = 10 * 60 * 1000
 /** Reminders for one unchanged inbox before the sweep gives up on it. */
 export const MAX_REMINDERS = 3
 
-// The agent's unprocessed parcels, wherever it lives. Best-effort: an unreachable SSH host reads as
-// "nothing unread" rather than aborting the sweep for every other agent.
+// The parcels in the agent's tray it has never opened, wherever it lives — `received/` minus the
+// `.opened` ledger `agent.sh` writes. Best-effort: an unreachable SSH host reads as "nothing unread"
+// rather than aborting the sweep for every other agent.
 async function readUnreadParcels(
   repoRoot: string,
   projectId: string,
   agent: Readonly<AgentState>,
 ): Promise<string[]> {
   if (!isSSH(agent.location)) {
-    return readInboxParcelNames(repoRoot, agent.id).catch(() => [])
+    const names = await readInboxParcelNames(repoRoot, agent.id).catch(() => [] as string[])
+    if (names.length === 0) return names
+    const opened = new Set(
+      (
+        await readFile(getAgentHandoffInOpenedLedgerPath(repoRoot, agent.id), 'utf-8').catch(
+          () => '',
+        )
+      )
+        .split('\n')
+        .filter(Boolean),
+    )
+    return names.filter((name) => !opened.has(name))
   }
   const dir = remoteAgentHandoffInReceivedDir(projectId, agent.id, agent.location.base)
   try {
     // `sp`, not `sq`: the path starts with `~/`, and quoting it whole makes the remote shell
     // read a literal `~` directory — which is always empty, so this sweep silently concluded
     // every SSH agent's inbox was clear and never re-announced an unread parcel to one.
-    const out = await getSSHTransport(agent.location).exec(`ls -1 ${sp(dir)} 2>/dev/null || true`)
+    // The ledger sits beside the tray (`handoff/in/.opened`); one round trip filters by it.
+    const out = await getSSHTransport(agent.location).exec(
+      `cd ${sp(dir)} 2>/dev/null || exit 0; for d in */; do [ -d "$d" ] || continue; ` +
+        'n=${d%/}; grep -qxF "$n" ../.opened 2>/dev/null || printf \'%s\\n\' "$n"; done; true',
+    )
     return out.split('\n').filter(Boolean).sort()
   } catch {
     return []
