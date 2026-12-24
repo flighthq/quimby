@@ -10,7 +10,10 @@
 //   bumped  = base bumped by the highest conventional-commits level among the commits since the
 //             last version tag (see version-scheme.ts for the pre-1.0 vs post-1.0 lanes). Either
 //             way a snapshot sorts *above* the last release as its upcoming version, not as a
-//             prerelease of it.
+//             prerelease of it — EXCEPT while a release is versioned but not yet tagged (base is
+//             ahead of the last tag, e.g. right after `version:package 0.3.0`): then base is used
+//             as-is, so the snapshot is `0.3.0-next.N`, sorting below the 0.3.0 the tag will
+//             publish, rather than a `0.3.1-next.N` that jumps past a release that does not exist.
 //   version = <bumped>-next.<count>.<sha>
 //             count    commits since the last version tag (`git rev-list --count <tag>..HEAD`),
 //                      resetting each release, so it reads as "Nth build toward the next version" —
@@ -37,7 +40,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { applyBump, detectBumpLevel } from './version-scheme'
+import { detectBumpLevel, getSnapshotTargetVersion } from './version-scheme'
 
 const SNAPSHOT_CHANNEL = 'next'
 const RELEASE_BRANCH = 'main'
@@ -55,7 +58,11 @@ if (branch !== RELEASE_BRANCH) {
 // The commit range since the last release drives both the bump level and the build count.
 const tag = lastVersionTag()
 const range = tag === undefined ? 'HEAD' : `${tag}..HEAD`
-const bumped = applyBump(readCliVersion(), detectBumpLevel(commitMessages(range)))
+const bumped = getSnapshotTargetVersion(
+  readCliVersion(),
+  tag,
+  detectBumpLevel(commitMessages(range)),
+)
 const version = `${bumped}-${SNAPSHOT_CHANNEL}.${commitCount(range)}.${shortSha()}`
 process.stdout.write(`version=${version}\ntag=${SNAPSHOT_CHANNEL}\n`)
 

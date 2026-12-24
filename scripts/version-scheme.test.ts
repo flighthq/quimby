@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyBump, detectBumpLevel, isBreakingCommit, isFeatureCommit } from './version-scheme'
+import {
+  applyBump,
+  detectBumpLevel,
+  getSnapshotTargetVersion,
+  isBreakingCommit,
+  isFeatureCommit,
+} from './version-scheme'
 
 describe('applyBump', () => {
   // Pre-1.0 is the ZeroVer lane: every level shifts down one digit, and the major stays 0.
@@ -39,6 +45,23 @@ describe('detectBumpLevel', () => {
   it('falls back to a fix for messages it does not recognize', () => {
     expect(detectBumpLevel(['tidy up the launcher', 'wip'])).toBe('fix')
     expect(detectBumpLevel([])).toBe('fix')
+  })
+})
+
+describe('getSnapshotTargetVersion', () => {
+  it('bumps past the last release once the source version matches its tag', () => {
+    expect(getSnapshotTargetVersion('0.3.0', '0.3.0', 'fix')).toBe('0.3.1')
+    expect(getSnapshotTargetVersion('0.3.0', '0.3.0', 'breaking')).toBe('0.4.0')
+  })
+
+  it('targets a versioned-but-untagged release as-is, so its snapshot sorts below it', () => {
+    expect(getSnapshotTargetVersion('0.3.0', '0.2.0', 'feature')).toBe('0.3.0')
+    expect(getSnapshotTargetVersion('0.3.0', '0.2.9', 'breaking')).toBe('0.3.0')
+    expect(getSnapshotTargetVersion('1.0.0', '0.9.0', 'fix')).toBe('1.0.0')
+  })
+
+  it('bumps when no release tag is reachable yet', () => {
+    expect(getSnapshotTargetVersion('0.2.0', undefined, 'fix')).toBe('0.2.1')
   })
 })
 
