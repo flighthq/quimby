@@ -1,322 +1,171 @@
 # Quimby
 
-Orchestrate multiple AI agents working on a single project in isolated environments — local or remote.
+Run several AI coding agents on one project, each in its own isolated clone, locally or on a remote machine, and decide what lands in your repository.
 
 Named after Chief Quimby from Inspector Gadget: you dispatch the work, agents deliver, and Quimby hand-carries the briefings in between.
 
-## Overview
+## Why
 
-Quimby manages the lifecycle of AI agent environments, carries work between them, and controls what crosses the boundary into your real repository. Each agent operates in its own clone of your source repo with a frozen baseline (`quimby/seed`). When an agent finishes, you review its diff and merge it — no stash/rebase churn.
+Agents produce work faster than a person can integrate it. Running several in parallel usually means worktrees, terminal tabs, and a cycle of stash, rebase, pop and resolve, with you relaying messages between lanes by hand. Quimby gives each agent its own clone and a fixed baseline, carries work and notes between agents for you, and keeps your real repository behind one explicit step: `quimby merge`.
 
-**Core concepts:**
+## Core concepts
 
-- **Agent** — an isolated environment with its own source clone. Agents run an AI tool (their _entrypoint_) inside a sandbox. They can't see each other — Quimby mediates all cross-agent communication.
-- **Handoff** — a parcel Quimby hand-carries from one agent to another (or out to your repo). Contains a note, a diff, or both. Assembled on demand, carried, then discarded — durable history lives in git.
-- **Seed** — the `quimby/seed` tag in each agent's repo marking the baseline all diffs are computed against.
-- **Boundary** — the line between agent work and your real repo. Work only crosses it through explicit user action (`quimby merge`).
-- **Server** — a host-side process that polls agent status and routes updates between agents via subscriptions.
+- **Agent**: an isolated working environment with its own clone of your repo, running an AI tool (its _entrypoint_, `claude` by default), usually inside a sandbox. Agents cannot see each other.
+- **Seed**: the `quimby/seed` tag in each agent's clone. An agent's work is everything in its tree (committed, uncommitted and untracked) since that tag.
+- **Handoff**: a parcel Quimby carries from one agent to another, or from you to an agent. It holds a note, a diff, files, or any mix of them. It is delivered and then dropped; lasting history lives in git.
+- **Boundary**: the line between agent work and your repository. Work only crosses it through `quimby merge` (or, if you opt in, the server's automated integration).
+- **Server**: `quimby serve`, the host-side process that lets isolated agents coordinate. It shares each agent's status with the others, delivers queued parcels, and brings agents onto your latest branch when it moves.
 
-## Installation
+## Requirements
+
+- Node.js 22 or later, `git`, and `tmux` (every agent runs in a persistent tmux session).
+- An agent CLI such as Claude Code or Codex.
+- Optional: a sandbox runtime ([Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) `sbx`, or OpenShell), and `ssh` + `rsync` for agents on remote machines.
+
+`quimby doctor` checks what your chosen setup needs.
+
+## Install
 
 ```bash
 npm install -g quimby
 ```
 
-## Quick Start
+Snapshots of the main branch are published under the `next` tag: `npm install -g quimby@next`.
 
-No config file or init command required. The first `quimby add` creates durable workspace storage automatically and links it into the repo as `.quimby/`.
+## Quick start
 
-```bash
-# Create an agent (runs an interactive walkthrough, or pass flags to stay scriptable)
-quimby add backend
-
-# Launch an interactive session
-quimby run backend
-
-# Assign a task (wakes the agent via tmux by default)
-quimby assign backend -m "Add JWT authentication to the /api/users endpoints"
-
-# Check on progress
-quimby status backend
-
-# Preview the work
-quimby diff backend
-
-# Merge to your repo (squashed commit on a branch)
-quimby merge backend -b feature/auth
-```
-
-### Multi-agent workflow
+From the root of a git repository:
 
 ```bash
-# Add a second agent
-quimby add reviewer
-
-# Carry backend's work to the reviewer
-quimby handoff backend reviewer -m "Review this for security issues"
-
-# The reviewer fills its outbox with feedback — deliver it
-quimby dispatch reviewer
-
-# Subscribe to get live status updates
-quimby subscribe reviewer backend
-quimby serve
+quimby init               # pick a starter: solo, review-loop or fleet; writes quimby.yaml
+quimby up                 # create the agents the starter declares
+quimby run                # open the dashboard: every agent in its own tab or pane
 ```
 
-## CLI Reference
+`quimby.yaml` is meant to be committed; it records your team's roles, presets and layouts. Nothing is required, though: `quimby add <agent>` creates a single agent without a config file, and everything private (host addresses, provider settings) goes in the ignored `.quimby/local.yaml`.
 
-All commands follow `verb target [qualifiers]`. Work moves along a few axes:
-
-- **sideways** (agent-to-agent or host-to-agent): `handoff`
-- **outbox routing** (agent's authored queue to recipients): `dispatch`
-- **out** (agent to your repo, across the boundary): `merge`
-- **in** (you to an agent's task): `assign`
-
-### Agents
-
-```
-quimby add <agent> [--role <role>] [-H <host>] [--host-alias <alias>] [--port <n>] [-s <ref>]   Create an agent
-quimby up <recipe>                                       Create missing agents/subscriptions from config
-quimby config <agent>                                     Interactively (re)configure an agent
-quimby run <agent> [-c <cmd>] [-r <runtime>]              Launch the agent interactively
-quimby set <agent> [-r <rt>] [-c <cmd>] [-H <host>] [-s <ref>]  Update agent config
-quimby list                                               Show agents and subscriptions
-quimby status [agent]                                     Show agent-written status
-quimby assign <agent> -m "..." [--no-nudge]               Set the agent's current task
-quimby delegate <agent> -m "..." [-c]                     Send a conditional user-directed task
-quimby diff <agent> [agent2]                              Show live diff against seed
-quimby nudge <agent> [-m <task>]                          Wake an agent; -m durably assigns first
-quimby nudge <agent> --raw -m <text> | --all --raw -m <text>  Type ephemeral session text
-quimby sync <agent...> [--all] [-f] [--base <ref>]        Sync agent(s) to their base
-quimby rebuild <agent> --force                            Recreate agent from scratch
-quimby rename <agent> <new-name>                          Rename agent
-quimby remove <agent> [--force]                           Remove agent
-quimby restore [--host <alias>] [--id <id>]                Reconnect durable storage after .quimby is lost
-quimby storage <path|list|prune|remove>                    Inspect and clean durable workspace storage
-```
-
-### Handoffs
-
-```
-quimby handoff <from> <to> [-m <note>] [--attach <w>]    Carry work between agents
-quimby handoff <to> [-m <note>]                           Carry host's work to an agent
-quimby delegate <to> -m <task> [-c]                       Send host-stamped user-directed work
-quimby dispatch <agent> [--no-nudge]                      Deliver agent's outbox parcels
-quimby merge <agent> [--commits|--patch] [--3way] [-b]    Merge agent work to your repo
-```
-
-### Server & Subscriptions
-
-```
-quimby serve [-p <port>] [--poll <secs>]                  Start the server (default port 7749)
-quimby subscribe <agent> <target>                         Agent receives target's status
-quimby unsubscribe <agent> <target>                       Remove subscription
-quimby doctor [agent] [-r <runtime>] [--host-alias <a>]   Check local/remote dependencies
-```
-
-### SSH Agents
-
-```
-quimby add researcher -H user@gpu-box                     Add a remote agent
-quimby sync researcher                                    Rsync project to remote
-quimby run researcher                                     Sync, init if needed, attach tmux
-```
-
-SSH agents are initialized lazily on first `quimby run` — no SSH connection required at add time. Sessions run in named tmux sessions that persist across disconnects.
-
-### Durable storage
-
-Quimby's durable local state lives under your user data directory (`$QUIMBY_DATA_HOME` when set, otherwise `$XDG_DATA_HOME/quimby` or `~/.local/share/quimby`). The project `.quimby/` entry is a link to that durable storage, so a `git clean -xfd` can remove the link without deleting the stored agent state.
+Give an agent work, then bring it back:
 
 ```bash
-quimby restore                         # relink this repo from the local registry
-quimby restore --host remote           # reconstruct state from remote agent storage
-quimby storage path                    # show this project's durable storage path
-quimby storage list                    # list known durable workspaces
-quimby storage prune                   # preview unregistered storage cleanup
-quimby storage prune --force           # remove unregistered storage
+quimby assign builder -m "Add JWT authentication to the /api/users endpoints"
+quimby status builder         # what it is doing, its self-reported check, how far behind it is
+quimby diff builder           # its work so far, against its seed
+quimby merge builder --preview
+quimby merge builder          # land its commits in your repository
 ```
 
-## Merge Modes
+`assign` saves the task to the agent's `assignment.md` and wakes it in its tmux session. By default `merge` replays the agent's own commits and leaves uncommitted work on the agent. A conflict is sent back to the agent to resolve, so your repository is never left mid-merge.
 
-`quimby merge` is the one verb that moves work across the boundary into your real repo.
+## Working with several agents
 
-| Mode               | Flag        | Description                                |
-| ------------------ | ----------- | ------------------------------------------ |
-| Squashed (default) |             | Single commit with combined diff           |
-| Commits            | `--commits` | Replays agent's individual commit sequence |
-| Patch              | `--patch`   | Applies diff to working tree, no commit    |
-| Three-way          | `--3way`    | Merge conflicts instead of aborting        |
+Agents talk through the courier, never directly:
 
-Use `-b` to land on a named branch. On conflict the staged parcel is kept and its path reported.
+```bash
+quimby handoff builder reviewer -m "Review this for security issues"   # builder's work + a note
+quimby handoff reviewer -m "Try my local fix"                          # your own work + a note
+quimby handoff reviewer --no-code --file data.csv -m "Use this dataset"
+quimby delegate builder -m "Switch to the new API"                     # a task stamped as from you
+```
+
+Inside its workspace each agent has `./agent.sh`, which it uses to update its status, read its inbox, send parcels (`handoff`, `ask`, `reply`, `escalate`), apply a new base (`rebase`), and record the result of its check (`attest`). Parcels an agent queues are delivered by `quimby dispatch <agent>`, or automatically while the server runs:
+
+```bash
+quimby serve        # status sharing, auto-delivery, base delivery; -it adds a shell on top
+```
+
+What else the server does, depending on configuration:
+
+- **Base delivery**: when a branch the agents track moves, the new base goes to every agent. An agent with no work in progress fast-forwards; one with work applies it itself when its tree is at a safe point.
+- **Automated integration** (opt-in): with `integrate: { from: integration }`, each new commit from that agent lands in your repository automatically, the same as `quimby merge integration --commits`.
+- **Session reaping** (opt-in): with `pool.idleTimeout`, idle agent sessions are closed. Their work stays on disk.
+
+### Who wakes whom
+
+Delivery is always durable, but not every parcel interrupts its recipient. In `quimby.yaml` you can declare who **directs** whom and who may **escalate** to whom. A parcel along a `directs` edge wakes its recipient; ordinary peer notes wait until the recipient's next turn. `nudge: all` wakes on every parcel, which suits an unattended fleet. A nudge is held while you are typing in that agent's pane (`whenFocused`, `focusGrace`).
 
 ## Configuration
 
-Quimby works without a config file. For shared project workflow, a tracked `quimby.yaml` is the auditable source of team intent: roles, presets, dashboard layouts, runtime profiles, and defaults that it names win over hidden config. Ignored per-checkout config in `.quimby/local.yaml` and user config can add local-only names and fill private machine details such as host bindings, provider URLs, and env without committing worker names, IP addresses, or credentials.
+A shortened `quimby.yaml`:
 
 ```yaml
-runtimeProfiles:
-  sbx-claude:
-    runtime: sbx
-    entrypoint: claude
-    args: [--dangerously-skip-permissions]
-
-  openshell-ollama:
-    runtime: openshell
-    entrypoint: codex
-    provider: ollama
-    requiredTools: [codex]
+default: review-loop
 
 roles:
   builder:
-    runtimeProfile: sbx-claude
+    runtime: sbx
+    entrypoint: claude
     check:
       command: npm run ci
-      verifyByDefault: false
-
+    escalatesTo: ['@reviewer']
   reviewer:
-    runtimeProfile: openshell-ollama
+    entrypoint: claude
+    directs: ['@builder']
+    instructions: |
+      Review incoming work and send concrete fixes back to the builder.
 
 layouts:
   review:
-    expr: 'reviewer | (builder integration) / ($ $):30'
+    expr: 'reviewer | @builder / $server:30'
 
-recipes:
+services:
+  server: quimby serve
+
+presets:
   review-loop:
     agents:
-      builder:
-        role: builder
-        hostAlias: gpu
-      reviewer:
-        role: reviewer
-      integration:
-        role: builder
-    subscriptions:
-      reviewer: [builder]
-      integration: [builder, reviewer]
+      reviewer: { role: reviewer }
+      builder: { role: builder, count: 2 }
     layout: review
 ```
 
-Machine-specific details can layer onto a tracked profile name from ignored `.quimby/local.yaml` or user config. Shared launch fields such as `runtime` and `entrypoint` remain owned by `quimby.yaml` when it defines them; private fields such as provider hosts and env can be filled locally:
+- **Roles** describe a kind of agent: runtime, entrypoint, check command, coordination edges and a standing charter (`instructions`).
+- **Presets** are named sets of agents. `quimby up` creates them, and `quimby run` opens their layout.
+- **Layouts** arrange the dashboard. A space puts agents in tabs, `/` stacks rows, `|` makes columns, `:N` sets a size, `@role` fills a pane with every agent of that role, `$` is a shell, and `$name` runs a service.
+- **Runtime profiles** (`runtimeProfiles:`) name a launch configuration, such as a different model or provider, which you can attach to a role or an agent.
 
-```yaml
-runtimeProfiles:
-  openshell-ollama:
-    ollama:
-      host: http://gpu:11434
+After editing config, `quimby sync --all` brings running agents up to date without restarting them. `quimby restart <agent>` applies a changed launch command.
 
-hosts:
-  gpu:
-    host: me@gpu
-```
+## Remote agents
 
 ```bash
-quimby add builder --role builder
-quimby up review-loop
-quimby run --layout review
-quimby doctor --host-alias gpu --runtime-profile openshell-ollama
+quimby host gpu --set me@gpu-box          # bind an alias privately (.quimby/local.yaml)
+quimby add researcher --host-alias gpu    # or set hostAlias in quimby.yaml
+quimby run researcher                     # rsyncs the project, provisions on first run, attaches
 ```
 
-Checks are advisory. `--verify` asks the agent to run its configured `check` in its own runtime and record an attestation; `merge` displays that signal but never blocks on it.
+The address stays out of git: `quimby.yaml` names the alias, and each machine binds it. Remote disk fills with each agent's build output. `quimby storage list-remote --host gpu` shows where the space went, and `quimby storage clean-remote --host gpu` reclaims ignored build directories without touching anyone's work.
 
-## Sync Targets
+## Everyday commands
 
-Each agent records a `syncRef` (the branch it synchronizes against, defaulting to the host branch at add time). `quimby sync` brings the agent onto that ref's latest tip:
+| Command | Purpose |
+| --- | --- |
+| `quimby list` / `quimby status` | Agents in this project and their state |
+| `quimby start` / `stop` / `restart <agent>` | Run an agent in the background, end its session, relaunch it |
+| `quimby disable` / `enable <agent>` | Shelve an agent without losing its work, then bring it back |
+| `quimby nudge <agent>` | Wake an agent (`-m` assigns first; `--raw -m` types text verbatim) |
+| `quimby log <agent>` | The agent's terminal output (`-f` follows its transcript) |
+| `quimby sync <agent> \| --all` | Deliver the latest base to agents |
+| `quimby sessions` | Every live agent session on this machine, across projects |
+| `quimby rebuild <agent> --force` | Recreate an agent from scratch |
 
-- **default** — stashes work, rebases onto the new base, restores. Work is kept.
-- **`-f`** — hard reset to the base (drops work, keeps mailbox). For "my work shipped, snap me forward."
-- **`--base <ref>`** — retarget to a different branch, then sync.
+The full reference is [cli-surface.md](https://github.com/flighthq/quimby/blob/main/tools/agents/docs/cli-surface.md). The design, including why each behavior works the way it does, is in [design.md](https://github.com/flighthq/quimby/blob/main/tools/agents/docs/design.md) and [design-decisions.md](https://github.com/flighthq/quimby/blob/main/tools/agents/docs/design-decisions.md).
 
-`rebuild --force` goes further: recreates the agent entirely, clearing its mailbox.
+## State on disk
 
-## Communication
-
-Agents run in sandboxes and can't see each other. Cross-agent communication is mediated by Quimby:
-
-**Direct carry** — `quimby handoff` picks up a parcel and hand-delivers it:
-
-```bash
-quimby handoff builder reviewer -m "Review this"     # builder → reviewer
-quimby handoff reviewer builder -m "Fix the null case"  # reviewer → builder
-quimby handoff reviewer -m "Look at my local tweak"   # host → reviewer
-```
-
-**Delegation** — when a supervisor should relay the user's task rather than ordinary peer advice, it uses `agent.sh delegate`; the host stamps the delivered parcel as user-directed. From the host, use `quimby delegate <agent> -m "..."`.
-
-**Nudging** — a bare `quimby nudge <agent>` wakes the agent with `continue`. Adding `-m` is an ergonomic alias for `quimby assign`: Quimby persists the new assignment, performs the normal sync, then wakes the agent. Use `quimby nudge <agent> --raw -m "..."` only for intentional ephemeral session input such as a CLI control command. Durable `-m` assignments cannot be broadcast with `--all`; explicit raw session input can.
-
-**Agent-authored routing** — agents stage parcels in their outbox addressed by recipient. `quimby dispatch` carries them all:
-
-```bash
-quimby dispatch reviewer    # deliver everything in reviewer's outbox
-```
-
-**Live status** — `quimby serve` polls and routes status updates via subscriptions:
-
-```bash
-quimby subscribe reviewer backend    # reviewer gets backend's status changes
-```
-
-## Workspace Layout
-
-```
-my-project/
-  .quimby/
-    state.yaml                  # workspace state (agents, subscriptions, IDs)
-    server.json                 # server pidfile (when running)
-    staging/                    # host loading dock (parcels mid-merge)
-    agents/
-      <agent-id>/               # keyed by stable UUID, not name
-        repo/                   # cloned source tree, tagged quimby/seed
-        assignment.md           # current task (set by assign)
-        status.md               # agent-written status
-        CLAUDE.md               # generated agent instructions
-        outbox/                 # parcels staged for pickup, addressed by recipient
-          <recipient>/
-        inbox/                  # parcels delivered by Quimby
-          <from>-<hash>/        # a parcel (meta.yaml written last)
-          status/               # live status mirrors from subscribed agents
-  src/
-  package.json
-```
-
-## Project Structure
-
-An npm-workspace monorepo split by capability — one package per domain, no catch-all `core`.
-
-| Package               | Path                 | Description                                    |
-| --------------------- | -------------------- | ---------------------------------------------- |
-| `quimby`              | `apps/cli`           | CLI binary (citty commands, tsup-bundled)      |
-| `@quimbyhq/types`     | `packages/types`     | Shared type definitions                        |
-| `@quimbyhq/errors`    | `packages/errors`    | Error taxonomy                                 |
-| `@quimbyhq/utils`     | `packages/utils`     | Generic helpers (fs, yaml, logger)             |
-| `@quimbyhq/paths`     | `packages/paths`     | On-disk and remote layout                      |
-| `@quimbyhq/template`  | `packages/template`  | Agent CLAUDE.md generation                     |
-| `@quimbyhq/git`       | `packages/git`       | Typed git CLI wrapper                          |
-| `@quimbyhq/transport` | `packages/transport` | Local/SSH transport abstraction                |
-| `@quimbyhq/runtimes`  | `packages/runtimes`  | Runtime adapters (local, sbx, openshell)       |
-| `@quimbyhq/workspace` | `packages/workspace` | State lifecycle (resolve, load, save, migrate) |
-| `@quimbyhq/agent`     | `packages/agent`     | Agent lifecycle (add, remove, rename, sync)    |
-| `@quimbyhq/handoff`   | `packages/handoff`   | Parcel assembly, delivery, and merge support   |
-| `@quimbyhq/server`    | `packages/server`    | HTTP server, status poller, client             |
-
-Dependency flow: types/errors/utils/paths/template → git/transport/runtimes → workspace → agent/handoff → server → apps/cli.
+Project state lives in `.quimby/`, which is added to `.gitignore` automatically. It is a link into your user data directory (`$QUIMBY_DATA_HOME`, else `$XDG_DATA_HOME/quimby` or `~/.local/share/quimby`; AppData on Windows, Application Support on macOS). Deleting it or running `git clean -x` loses nothing: the next command reconnects automatically, and `quimby restore` handles the cases it cannot work out on its own.
 
 ## Development
 
+An npm-workspace monorepo with one package per capability under `packages/` and the CLI in `apps/cli`. Start with [developing.md](https://github.com/flighthq/quimby/blob/main/tools/agents/docs/developing.md).
+
 ```bash
 npm install
-npm run build           # tsc -b project references (libs) + tsup (CLI)
-npm run typecheck       # tsc -b --noEmit
-npm run fix             # auto-fix lint + formatting
-npm run check           # typecheck + lint + format + governance checks
-npm run ci              # build + check + test (full gate)
-npm test                # vitest (watch mode)
-npm run test:run        # single test pass
-npm run test:coverage   # coverage report
+npm run build          # tsc -b for the libraries, tsup for the CLI
+npm test               # one vitest pass (test:watch to watch)
+npm run fix            # auto-fix lint, formatting and describe order
+npm run check          # typecheck, lint, format and governance checks
+npm run ci             # build + check + test
 ```
-
-**Tech stack:** TypeScript, ESM, Node 22+, citty (CLI), @clack/prompts (interactive config), tsup (CLI bundling), tsc -b (library builds), execa, consola, vitest.
 
 ## License
 
