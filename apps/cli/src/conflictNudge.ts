@@ -23,6 +23,11 @@ export interface ConflictNudgeOptions {
    * script that merges expects the agent to be told.
    */
   whenNonInteractive: 'nudge' | 'print'
+  /**
+   * Already decided by the caller (`sync --nudge` / `--no-nudge`, or a sweep's quiet default): skip
+   * the prompt and do this, TTY or not. Unset means ask when there is a terminal to ask on.
+   */
+  decided?: 'nudge' | 'print'
 }
 
 /**
@@ -48,6 +53,7 @@ export async function offerConflictNudge(opts: Readonly<ConflictNudgeOptions>): 
       `"${displayName}" isn't running — start it with \`quimby start ${displayName}\`, ` +
       `then have it rebase onto ${remoteTrackingRef(syncRef)}.`,
     whenNonInteractive: opts.whenNonInteractive,
+    decided: opts.decided,
   })
 }
 
@@ -79,6 +85,7 @@ export async function offerApplyBaseNudge(
       `"${displayName}" isn't running — it applies the base itself on its next run ` +
       `(\`./agent.sh rebase\`), or \`quimby sync ${displayName} -f\` forces it, discarding its work.`,
     whenNonInteractive: opts.whenNonInteractive,
+    decided: opts.decided,
   })
 }
 
@@ -136,6 +143,8 @@ export async function offerApplyBaseNudgeAll(
       deferred?: SyncDeferReason
     }>
     whenNonInteractive: 'nudge' | 'print'
+    /** As on {@link ConflictNudgeOptions.decided}. */
+    decided?: 'nudge' | 'print'
   }>,
 ): Promise<number> {
   // Only agents with a live session can be typed into. A stopped one applies the base on its next
@@ -159,23 +168,22 @@ export async function offerApplyBaseNudgeAll(
   if (live.length === 0) return 0
 
   const names = live.map((e) => e.displayName).join(', ')
+  // `--nudge` re-runs the sync (a no-op for an agent already holding the base) and wakes them —
+  // one command, rather than one per agent.
+  const fallback = `To wake them to apply it: quimby sync ${live.map((e) => e.displayName).join(' ')} --nudge`
   const interactive = Boolean(process.stdout.isTTY && process.stdin.isTTY)
-  if (!interactive) {
-    if (opts.whenNonInteractive === 'print') {
-      logger.info(
-        `To ask them yourself: ${live.map((e) => `quimby sync ${e.displayName}`).join('; ')}`,
-      )
-      return 0
-    }
-  } else {
+  const decision = opts.decided ?? (interactive ? undefined : opts.whenNonInteractive)
+  if (decision === 'print') {
+    logger.info(fallback)
+    return 0
+  }
+  if (decision === undefined) {
     const answer = await confirm({
       message: `Nudge ${live.length} agent(s) to apply the delivered base? (${names})`,
       initialValue: true,
     })
     if (isCancel(answer) || !answer) {
-      logger.info(
-        `To ask them yourself: ${live.map((e) => `quimby sync ${e.displayName}`).join('; ')}`,
-      )
+      logger.info(fallback)
       return 0
     }
   }
@@ -194,7 +202,7 @@ export async function offerApplyBaseNudgeAll(
 
 /** The ready-to-paste equivalent for the deferral case. */
 export function applyBaseNudgeCommand(displayName: string): string {
-  return `To ask it yourself: quimby nudge ${displayName} --raw -m "${renderApplyBaseRequest()}"`
+  return `To wake it to apply it: quimby sync ${displayName} --nudge`
 }
 
 async function offerNudge(opts: {
@@ -205,6 +213,7 @@ async function offerNudge(opts: {
   fallback: string
   notRunning: string
   whenNonInteractive: 'nudge' | 'print'
+  decided?: 'nudge' | 'print'
 }): Promise<boolean> {
   if (!(await hasAgentSession(opts.agent))) {
     logger.info(opts.notRunning)
@@ -212,12 +221,12 @@ async function offerNudge(opts: {
   }
 
   const interactive = Boolean(process.stdout.isTTY && process.stdin.isTTY)
-  if (!interactive) {
-    if (opts.whenNonInteractive === 'print') {
-      logger.info(opts.fallback)
-      return false
-    }
-  } else {
+  const decision = opts.decided ?? (interactive ? undefined : opts.whenNonInteractive)
+  if (decision === 'print') {
+    logger.info(opts.fallback)
+    return false
+  }
+  if (decision === undefined) {
     const answer = await confirm({ message: opts.question, initialValue: true })
     if (isCancel(answer) || !answer) {
       logger.info(opts.fallback)

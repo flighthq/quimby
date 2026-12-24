@@ -44,10 +44,10 @@ afterEach(() => {
 })
 
 describe('applyBaseNudgeCommand', () => {
-  it('uses --raw, since this is an ephemeral poke rather than a durable assignment', () => {
-    const cmd = applyBaseNudgeCommand('builder')
-    expect(cmd).toContain('quimby nudge builder --raw')
-    expect(cmd).toContain('./agent.sh rebase')
+  // `sync --nudge` re-delivers (a no-op for an agent already holding the base) and wakes it, which
+  // is shorter to type than the courier text and cannot drift from what the prompt would have sent.
+  it('points at sync --nudge', () => {
+    expect(applyBaseNudgeCommand('builder')).toContain('quimby sync builder --nudge')
   })
 })
 
@@ -110,7 +110,29 @@ describe('offerApplyBaseNudge', () => {
       await offerApplyBaseNudge({ agent, displayName: 'builder', whenNonInteractive: 'print' }),
     ).toBe(false)
     expect(nudgeAgentSession).not.toHaveBeenCalled()
-    expect(info).toHaveBeenCalledWith(expect.stringContaining('quimby nudge builder --raw'))
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('quimby sync builder --nudge'))
+  })
+
+  it('does what the caller decided, without asking, TTY or not', async () => {
+    setTTY(true)
+    expect(
+      await offerApplyBaseNudge({
+        agent,
+        displayName: 'builder',
+        whenNonInteractive: 'print',
+        decided: 'nudge',
+      }),
+    ).toBe(true)
+    expect(
+      await offerApplyBaseNudge({
+        agent,
+        displayName: 'builder',
+        whenNonInteractive: 'print',
+        decided: 'print',
+      }),
+    ).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(nudgeAgentSession).toHaveBeenCalledTimes(1)
   })
 
   it('prints the paste-able command when the user declines', async () => {
@@ -120,7 +142,7 @@ describe('offerApplyBaseNudge', () => {
       await offerApplyBaseNudge({ agent, displayName: 'builder', whenNonInteractive: 'print' }),
     ).toBe(false)
     expect(nudgeAgentSession).not.toHaveBeenCalled()
-    expect(info).toHaveBeenCalledWith(expect.stringContaining('./agent.sh rebase'))
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('quimby sync builder --nudge'))
   })
 
   // A stopped agent has no prompt to type into, and it will apply the base itself on next run —
@@ -164,12 +186,27 @@ describe('offerApplyBaseNudgeAll', () => {
     )
   })
 
-  it('nudges nothing and prints the per-agent commands when declined', async () => {
+  it('nudges nothing and prints the one command that would, when declined', async () => {
     setTTY(true)
     confirm.mockResolvedValue(false)
     expect(await offerApplyBaseNudgeAll({ agents: two, whenNonInteractive: 'print' })).toBe(0)
     expect(nudgeAgentSession).not.toHaveBeenCalled()
-    expect(info).toHaveBeenCalledWith(expect.stringContaining('quimby sync foreman'))
+    expect(info).toHaveBeenCalledWith(
+      expect.stringContaining('quimby sync foreman builder2 --nudge'),
+    )
+  })
+
+  // A sweep is housekeeping: `sync --all` decides `print` unless --nudge was given, so it never
+  // prompts to wake a whole fleet at once — and with --nudge it wakes them without asking.
+  it('does what the caller decided, without asking', async () => {
+    setTTY(true)
+    expect(
+      await offerApplyBaseNudgeAll({ agents: two, whenNonInteractive: 'print', decided: 'print' }),
+    ).toBe(0)
+    expect(
+      await offerApplyBaseNudgeAll({ agents: two, whenNonInteractive: 'print', decided: 'nudge' }),
+    ).toBe(2)
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('only prints when there is no TTY', async () => {

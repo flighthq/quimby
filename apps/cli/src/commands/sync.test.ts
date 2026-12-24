@@ -2,8 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const syncAgents = vi.hoisted(() => vi.fn())
 const offerConflictNudge = vi.hoisted(() => vi.fn(async () => true))
+const offerApplyBaseNudge = vi.hoisted(() => vi.fn(async () => true))
+const offerApplyBaseNudgeAll = vi.hoisted(() => vi.fn(async () => 0))
 
-vi.mock('../conflictNudge', () => ({ offerConflictNudge }))
+vi.mock('../conflictNudge', () => ({
+  offerApplyBaseNudge,
+  offerApplyBaseNudgeAll,
+  offerConflictNudge,
+}))
 
 vi.mock('@quimbyhq/workspace', async (importOriginal) => ({
   ...((await importOriginal()) as object),
@@ -51,6 +57,50 @@ describe('runSyncCommand', () => {
         whenNonInteractive: 'print',
       }),
     )
+  })
+
+  // Naming one agent is close to deciding to wake it; a sweep is housekeeping. So the single sync
+  // still asks, `--all` only says how, and --nudge / --no-nudge settle it either way.
+  describe('nudge default', () => {
+    async function deferAll(args: Record<string, unknown>) {
+      const workspace = await import('@quimbyhq/workspace')
+      vi.mocked(workspace.resolveWorkspace).mockResolvedValueOnce({
+        state: {
+          id: 'proj-id',
+          agents: { a: { id: 'a', name: 'a' }, b: { id: 'b', name: 'b' } },
+        },
+        repoRoot: '/fake/root',
+      } as never)
+      const names = args.all ? ['a', 'b'] : [args.agent as string]
+      syncAgents.mockResolvedValueOnce(names.map((name) => ({ name, outcome: 'delivered' })))
+      const { default: cmd } = await import('./sync')
+      await cmd.run!({ args: { all: false, force: false, current: false, ...args } } as never)
+    }
+
+    it('asks for a single agent', async () => {
+      await deferAll({ agent: 'a' })
+      expect(offerApplyBaseNudge).toHaveBeenCalledWith(
+        expect.objectContaining({ decided: undefined }),
+      )
+    })
+
+    it('only prints for --all', async () => {
+      await deferAll({ all: true })
+      expect(offerApplyBaseNudgeAll).toHaveBeenCalledWith(
+        expect.objectContaining({ decided: 'print' }),
+      )
+    })
+
+    it('wakes without asking with --nudge, and never with --no-nudge', async () => {
+      await deferAll({ all: true, nudge: true })
+      expect(offerApplyBaseNudgeAll).toHaveBeenLastCalledWith(
+        expect.objectContaining({ decided: 'nudge' }),
+      )
+      await deferAll({ agent: 'a', nudge: false })
+      expect(offerApplyBaseNudge).toHaveBeenLastCalledWith(
+        expect.objectContaining({ decided: 'print' }),
+      )
+    })
   })
 
   it('does not offer a nudge when the agent repo is wedged (agentClean false)', async () => {

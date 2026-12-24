@@ -44,6 +44,12 @@ export default defineCommand({
       description: "Retarget to the host's current branch, then sync onto it (pairs with -f)",
       default: false,
     },
+    nudge: {
+      type: 'boolean',
+      alias: 'n',
+      description:
+        'Wake agents left needing to act (to apply the base, or resolve a conflict) without asking; --no-nudge never wakes. Default: a single agent asks, a sweep (--all or several names) only prints how',
+    },
   },
   run: runSyncCommand,
 })
@@ -59,6 +65,7 @@ export async function runSyncCommand({
     apply: boolean
     base?: string
     current: boolean
+    nudge?: boolean
   }
 }): Promise<void> {
   const { state, repoRoot } = await resolveWorkspace()
@@ -66,6 +73,11 @@ export async function runSyncCommand({
   // citty puts every positional in `args._` (including the one bound to `agent`), so
   // dedupe to avoid syncing the first agent twice.
   const names = [...new Set([args.agent, ...(args._ ?? [])].filter((n): n is string => Boolean(n)))]
+  // Naming one agent is close to deciding to wake it, so that still asks. A sweep is housekeeping:
+  // waking a whole fleet at once is rarely what it is for, so it only says how unless told to.
+  const sweep = args.all || names.length > 1
+  const decided: 'nudge' | 'print' | undefined =
+    args.nudge === true ? 'nudge' : args.nudge === false || sweep ? 'print' : undefined
 
   try {
     const outcomes = await syncAgents(
@@ -99,6 +111,7 @@ export async function runSyncCommand({
           displayName: deferred[0].name,
           deferred: deferred[0].deferred,
           whenNonInteractive: 'print',
+          decided,
         })
       }
     } else if (deferred.length > 1) {
@@ -108,6 +121,7 @@ export async function runSyncCommand({
           return agent ? [{ agent, displayName: o.name, deferred: o.deferred }] : []
         }),
         whenNonInteractive: 'print',
+        decided,
       })
     }
   } catch (err) {
@@ -123,6 +137,7 @@ export async function runSyncCommand({
           displayName: names[0],
           syncRef: agent.syncRef ?? state.sourceRef,
           whenNonInteractive: 'print',
+          decided,
         })
       }
     }
