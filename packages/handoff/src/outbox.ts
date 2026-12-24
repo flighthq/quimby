@@ -1,9 +1,11 @@
-import { readdir, readFile, rename, rm } from 'node:fs/promises'
+import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 
 import {
   getAgentHandoffInProcessedDir,
   getAgentHandoffInProcessedLedgerPath,
   getAgentHandoffInReceivedParcelDir,
+  getAgentHandoffOutBouncedDir,
+  getAgentHandoffOutBouncedRecipientDir,
   getAgentHandoffOutQueuedDir,
   getAgentHandoffOutQueuedRecipientDir,
   getAgentHandoffOutSentDir,
@@ -11,6 +13,7 @@ import {
   remoteAgentHandoffInProcessedDir,
   remoteAgentHandoffInProcessedLedgerPath,
   remoteAgentHandoffInReceivedDir,
+  remoteAgentHandoffOutBouncedDir,
   remoteAgentHandoffOutQueuedDir,
   remoteAgentHandoffOutSentDir,
 } from '@quimbyhq/paths'
@@ -40,6 +43,45 @@ export async function clearRemoteOutboxDraft(
   const queued = `${queuedDir}/${sq(recipient)}`
   const sent = `${sentDir}/${sq(recipient)}`
   await transport.exec(`mkdir -p ${sentDir} && rm -rf ${sent} && mv ${queued} ${sent}`)
+}
+
+/**
+ * Move a queued parcel addressed to a recipient that does not exist out of the queue, into
+ * `out/bounced/<recipient>/` with a `BOUNCED.md` saying why and what to do. For an SSH sender the
+ * remote original is moved too — otherwise the next pickup would re-present it as queued.
+ *
+ * It used to stay in `out/queued` "to fix". Nothing told the sender, so nothing ever fixed it, and
+ * because the server's attempt-once tracker lives in memory, every `quimby serve` start re-attempted
+ * and re-warned about the same parcels — some addressed to agents removed long ago. Moving it makes
+ * the bounce a single event, and the sender's `agent.sh` reports `out/bounced/` once.
+ * Returns whether a queued parcel was there to move.
+ */
+export async function markHandoffBounced(
+  repoRoot: string,
+  agent: Readonly<AgentState>,
+  projectId: string,
+  recipient: string,
+): Promise<boolean> {
+  const note = renderBounceNote(recipient)
+  if (isSSH(agent.location)) {
+    const base = agent.location.base
+    const queued = `${remoteAgentHandoffOutQueuedDir(projectId, agent.id, base)}/${sq(recipient)}`
+    const bouncedDir = remoteAgentHandoffOutBouncedDir(projectId, agent.id, base)
+    const bounced = `${bouncedDir}/${sq(recipient)}`
+    await getSSHTransport(agent.location).exec(
+      `[ -d ${queued} ] || exit 0; mkdir -p ${bouncedDir} && rm -rf ${bounced} && ` +
+        `mv ${queued} ${bounced} && cat > ${bounced}/BOUNCED.md`,
+      { input: note },
+    )
+  }
+  const queued = getAgentHandoffOutQueuedRecipientDir(repoRoot, agent.id, recipient)
+  if (!(await exists(queued))) return isSSH(agent.location)
+  await ensureDir(getAgentHandoffOutBouncedDir(repoRoot, agent.id))
+  const bounced = getAgentHandoffOutBouncedRecipientDir(repoRoot, agent.id, recipient)
+  await rm(bounced, { recursive: true, force: true })
+  await rename(queued, bounced)
+  await writeFile(join(bounced, 'BOUNCED.md'), note)
+  return true
 }
 
 /**
@@ -216,4 +258,15 @@ function parseDraft(content: string): OutboxDraft {
   const expectsReply = /^\s*expects?[-_]?reply:\s*true\s*$/im.test(frontmatter) || undefined
   const replyTo = frontmatter.match(/^\s*reply[-_]?to:\s*(\S+)\s*$/im)?.[1]
   return { note, attach, delegated, escalate, expectsReply, replyTo }
+}
+
+function renderBounceNote(recipient: string): string {
+  return (
+    `# Not delivered: there is no agent named "${recipient}"\n\n` +
+    `Quimby could not deliver this parcel because "${recipient}" is not an agent in this ` +
+    'workspace. It may have been renamed or removed, or never existed. The parcel was moved here ' +
+    'from `out/queued/` so it is not retried.\n\n' +
+    'To deliver it, send it again to an agent `./agent.sh peers` lists. If it is no longer ' +
+    'needed, delete this directory.\n'
+  )
 }

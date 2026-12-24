@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -6,6 +6,7 @@ import { addAll, commit, init, tag } from '@quimbyhq/git'
 import {
   getAgentDir,
   getAgentHandoffInReceivedParcelDir,
+  getAgentHandoffOutBouncedRecipientDir,
   getAgentHandoffOutDraftRecipientDir,
   getAgentHandoffOutQueuedDir,
   getAgentHandoffOutQueuedRecipientDir,
@@ -22,6 +23,7 @@ import {
   clearRemoteOutboxDraft,
   copyOutboxExtraFiles,
   hasInboxParcel,
+  markHandoffBounced,
   markHandoffSent,
   pickupRemoteOutbox,
   readOutboxDraft,
@@ -225,6 +227,42 @@ describe('hasInboxParcel', () => {
 
     const cmd = (sshTransport.exec.mock.calls[0] as unknown as [string])[0]
     expect(cmd).toMatch(/grep -qxF .*2>\/dev\/null/)
+  })
+})
+
+describe('markHandoffBounced', () => {
+  it('reports nothing to move when the queued parcel does not exist', async () => {
+    expect(await markHandoffBounced(dir, agent('ghost', { type: 'local' }), 'proj', 'x')).toBe(
+      false,
+    )
+  })
+
+  it('moves a queued parcel to out/bounced with a note naming the missing agent', async () => {
+    await setupAgentRepo(dir, 'review')
+    const queued = getAgentHandoffOutQueuedRecipientDir(dir, 'review', 'user')
+    await mkdir(queued, { recursive: true })
+    await writeFile(join(queued, 'README.md'), 'ship it')
+    expect(await markHandoffBounced(dir, agent('review', { type: 'local' }), 'proj', 'user')).toBe(
+      true,
+    )
+    const bounced = getAgentHandoffOutBouncedRecipientDir(dir, 'review', 'user')
+    expect(await exists(queued)).toBe(false)
+    expect(await readFile(join(bounced, 'README.md'), 'utf-8')).toBe('ship it')
+    expect(await readFile(join(bounced, 'BOUNCED.md'), 'utf-8')).toContain('"user"')
+  })
+
+  it('moves the remote original too, so the next pickup cannot re-queue it', async () => {
+    await markHandoffBounced(
+      dir,
+      agent('9b35cd55', { type: 'ssh', host: 'joshua@box' }),
+      'proj',
+      'user',
+    )
+    const [cmd, opts] = sshTransport.exec.mock.calls[0] as unknown as [string, { input: string }]
+    expect(cmd).toMatch(/mv \S+\/out\/queued\/'user' \S+\/out\/bounced\/'user'/)
+    expect(cmd).toContain('cat > ')
+    // The reason travels on stdin, never in the command line.
+    expect(opts.input).toContain('no agent named "user"')
   })
 })
 

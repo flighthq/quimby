@@ -166,7 +166,13 @@ export async function autoDispatchOutboxes(
         // no-op; if it failed, this cycle picks it up.
         forgetOutboxAttempt(tracker, `${sender}/${result.recipient}`, mtimes.get(result.recipient))
       } else if (result.status === 'unknown') {
-        reporter.warn(`  "${result.recipient}" is not an agent — left in "${sender}" outbox to fix`)
+        // Moved out of the queue, so this is said once per bounce rather than on every server start.
+        reporter.warn(
+          result.bounced
+            ? `  "${result.recipient}" is not an agent — "${sender}"'s parcel moved to its ` +
+                'out/bounced/ (its agent.sh reports it)'
+            : `  "${result.recipient}" is not an agent — left in "${sender}" outbox to fix`,
+        )
       } else {
         // A FAILED carry (unreachable host, transient fs error) is retried on the next cycle:
         // forget the attempt so the unchanged draft classifies as dispatchable again. Attempt-once

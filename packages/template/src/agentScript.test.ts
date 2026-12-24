@@ -930,6 +930,23 @@ describe('renderAgentScript bulk inbox close', () => {
     },
   )
 
+  it.runIf(posix)(
+    'tells the sender once about a parcel the host bounced, and wake repeats it',
+    () => {
+      const root = makeAgentWorkspace()
+      mkdirSync(join(root, 'handoff', 'out', 'bounced', 'user'), { recursive: true })
+      const run = (args: string[]) =>
+        execFileSync('sh', ['-c', `sh ${join(root, 'agent.sh')} ${args.join(' ')} 2>&1`], {
+          cwd: root,
+          encoding: 'utf-8',
+        })
+      expect(run(['peers'])).toContain('NOT delivered — no agent named: user')
+      // Said once: the next command is quiet about it.
+      expect(run(['peers'])).not.toContain('NOT delivered')
+      expect(run(['wake'])).toContain('parcels you queued that were NOT delivered')
+    },
+  )
+
   it.runIf(posix)('refuses a bulk delete', () => {
     const root = makeAgentWorkspace()
     drop(root, 'keep-me')

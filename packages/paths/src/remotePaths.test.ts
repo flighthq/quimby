@@ -12,6 +12,7 @@ import {
   remoteAgentHandoffInOpenedLedgerPath,
   remoteAgentHandoffInProcessedDir,
   remoteAgentHandoffInReceivedDir,
+  remoteAgentHandoffOutBouncedDir,
   remoteAgentHandoffOutDraftDir,
   remoteAgentHandoffOutQueuedDir,
   remoteAgentHandoffOutSentDir,
@@ -106,6 +107,14 @@ describe('remoteAgentHandoffInReceivedDir', () => {
   it('returns the remote in/received dir', () => {
     expect(remoteAgentHandoffInReceivedDir('proj-id', 'alice', '/base')).toBe(
       '/base/.quimby/agents/alice/handoff/in/received',
+    )
+  })
+})
+
+describe('remoteAgentHandoffOutBouncedDir', () => {
+  it('returns the remote out/bounced dir', () => {
+    expect(remoteAgentHandoffOutBouncedDir('proj-id', 'alice', '/base')).toBe(
+      '/base/.quimby/agents/alice/handoff/out/bounced',
     )
   })
 })

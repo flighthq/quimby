@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -6,6 +6,7 @@ import { addAll, commit, init, tag } from '@quimbyhq/git'
 import {
   getAgentDir,
   getAgentHandoffInReceivedParcelDir,
+  getAgentHandoffOutBouncedRecipientDir,
   getAgentHandoffOutQueuedRecipientDir,
   getAgentHandoffOutSentRecipientDir,
   getAgentRepoDir,
@@ -96,7 +97,9 @@ describe('dispatchOutbox', () => {
     expect(await dispatchOutbox({ state: stateWith(), repoRoot: dir, sender: 'ghost' })).toEqual([])
   })
 
-  it('bounces an unknown recipient (left in the outbox)', async () => {
+  // A bounce is final, so it leaves the queue: left there, every later dispatch (and every
+  // `quimby serve` start) re-attempted and re-reported it, and the sender was never told.
+  it('bounces an unknown recipient out of the queue into out/bounced, saying why', async () => {
     await setupAgentRepo(dir, 'review')
     await stageDraft(dir, 'review', 'ghost', 'fix Y')
     const results = await dispatchOutbox({
@@ -104,8 +107,18 @@ describe('dispatchOutbox', () => {
       repoRoot: dir,
       sender: 'review',
     })
-    expect(results).toEqual([{ recipient: 'ghost', status: 'unknown' }])
-    expect(await exists(getAgentHandoffOutQueuedRecipientDir(dir, 'review', 'ghost'))).toBe(true)
+    expect(results).toEqual([{ recipient: 'ghost', status: 'unknown', bounced: true }])
+    expect(await exists(getAgentHandoffOutQueuedRecipientDir(dir, 'review', 'ghost'))).toBe(false)
+    const bounced = getAgentHandoffOutBouncedRecipientDir(dir, 'review', 'ghost')
+    expect(await readFile(join(bounced, 'README.md'), 'utf-8')).toContain('fix Y')
+    expect(await readFile(join(bounced, 'BOUNCED.md'), 'utf-8')).toContain(
+      'there is no agent named "ghost"',
+    )
+
+    // Nothing left to re-attempt: a second dispatch reports nothing for it.
+    expect(
+      await dispatchOutbox({ state: stateWith('review'), repoRoot: dir, sender: 'review' }),
+    ).toEqual([])
   })
 
   it('delivers a note-only draft, drains it to .sent, and lands it in the inbox', async () => {

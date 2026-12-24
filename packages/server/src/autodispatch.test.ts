@@ -238,7 +238,7 @@ describe('autoDispatchOutboxes', () => {
     expect(meta.attestation).toEqual({ command: 'npm run ci', result: 'pass' })
   })
 
-  it('bounces an unknown recipient with a warning, leaving the draft in place', async () => {
+  it('bounces an unknown recipient once, moving it out of the queue', async () => {
     await setupAgentRepo('review')
     await stageDraft('review', 'ghost', 'hi')
     const tracker = createOutboxDispatchTracker()
@@ -248,8 +248,17 @@ describe('autoDispatchOutboxes', () => {
     const { reporter, events } = collectingReporter()
     await autoDispatchOutboxes(dir, state, tracker, reporter)
 
-    expect(await exists(getAgentHandoffOutQueuedRecipientDir(dir, 'review', 'ghost'))).toBe(true)
-    expect(events.some((e) => e.level === 'warn' && /not an agent/.test(e.message))).toBe(true)
+    expect(await exists(getAgentHandoffOutQueuedRecipientDir(dir, 'review', 'ghost'))).toBe(false)
+    expect(
+      events.some((e) => e.level === 'warn' && /moved to its out\/bounced/.test(e.message)),
+    ).toBe(true)
+
+    // A fresh tracker — a restarted `quimby serve` — finds nothing to warn about again.
+    const restarted = collectingReporter()
+    const fresh = createOutboxDispatchTracker()
+    await autoDispatchOutboxes(dir, state, fresh)
+    await autoDispatchOutboxes(dir, state, fresh, restarted.reporter)
+    expect(restarted.events.some((e) => /not an agent/.test(e.message))).toBe(false)
   })
 
   it('prunes the tracker entry when a draft vanishes before it settles', async () => {

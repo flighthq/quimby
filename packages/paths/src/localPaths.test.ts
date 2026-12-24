@@ -7,6 +7,8 @@ import {
   getAgentHandoffInProcessedDir,
   getAgentHandoffInReceivedDir,
   getAgentHandoffInReceivedParcelDir,
+  getAgentHandoffOutBouncedDir,
+  getAgentHandoffOutBouncedRecipientDir,
   getAgentHandoffOutDraftDir,
   getAgentHandoffOutDraftRecipientDir,
   getAgentHandoffOutQueuedDir,
@@ -69,6 +71,22 @@ describe('getAgentHandoffInReceivedParcelDir', () => {
   it('returns a delivered parcel dir under in/received, content-named', () => {
     expect(getAgentHandoffInReceivedParcelDir('/root', 'alice', 'bob-a1b2c3d4')).toBe(
       '/root/.quimby/agents/alice/handoff/in/received/bob-a1b2c3d4',
+    )
+  })
+})
+
+describe('getAgentHandoffOutBouncedDir', () => {
+  it('returns the bounced-parcel dir under out/', () => {
+    expect(getAgentHandoffOutBouncedDir('/root', 'alice')).toBe(
+      '/root/.quimby/agents/alice/handoff/out/bounced',
+    )
+  })
+})
+
+describe('getAgentHandoffOutBouncedRecipientDir', () => {
+  it('returns a bounced parcel by the recipient it was addressed to', () => {
+    expect(getAgentHandoffOutBouncedRecipientDir('/root', 'alice', 'user')).toBe(
+      '/root/.quimby/agents/alice/handoff/out/bounced/user',
     )
   })
 })

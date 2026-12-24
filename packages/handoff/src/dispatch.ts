@@ -12,6 +12,7 @@ import {
   clearRemoteOutboxDraft,
   copyOutboxExtraFiles,
   hasInboxParcel,
+  markHandoffBounced,
   markHandoffSent,
   pickupRemoteOutbox,
   readOutboxDraft,
@@ -22,6 +23,8 @@ import { deliverHandoff, discardHandoff } from './parcel'
 export interface DispatchOutboxResult {
   recipient: string
   status: 'delivered' | 'unknown' | 'failed' | 'busy'
+  /** For `unknown`: the queued parcel was moved to the sender's `out/bounced/`. */
+  bounced?: boolean
   parcelName?: string
   hasNote?: boolean
   /** Extra files the sender attached (via `agent.sh handoff --file`) that were carried along. */
@@ -133,7 +136,12 @@ export async function dispatchOutbox(opts: {
   for (const recipient of recipients) {
     const recip = Object.hasOwn(state.agents, recipient) ? state.agents[recipient] : undefined
     if (!recip) {
-      results.push({ recipient, status: 'unknown' })
+      // A bounce is final, so it is taken out of the queue rather than left to be re-attempted (and
+      // re-reported) by every later dispatch. Best-effort: a failed move just leaves it queued.
+      const bounced = await markHandoffBounced(repoRoot, senderState, state.id, recipient).catch(
+        () => false,
+      )
+      results.push({ recipient, status: 'unknown', bounced })
       continue
     }
     try {

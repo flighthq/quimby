@@ -48,6 +48,15 @@ export function remoteAgentHandoffOutQueuedDir(
   return `${remoteAgentHandoffDir(projectId, agentId, base)}/out/queued`
 }
 
+/** The remote twin of {@link getAgentHandoffOutBouncedDir}. */
+export function remoteAgentHandoffOutBouncedDir(
+  projectId: string,
+  agentId: string,
+  base?: string,
+): string {
+  return `${remoteAgentHandoffDir(projectId, agentId, base)}/out/bounced`
+}
+
 export function remoteAgentHandoffOutSentDir(
   projectId: string,
   agentId: string,

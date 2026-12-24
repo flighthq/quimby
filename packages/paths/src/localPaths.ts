@@ -154,6 +154,20 @@ export function getAgentHandoffDir(repoRoot: string, agentId: string): string {
   return join(repoRoot, '.quimby', 'agents', agentId, 'handoff')
 }
 
+// `out/bounced/<recipient>` — a queued parcel addressed to an agent that does not exist, moved out
+// of the queue so it is not re-attempted (and re-reported) forever, with a BOUNCED.md saying why.
+export function getAgentHandoffOutBouncedDir(repoRoot: string, agentId: string): string {
+  return join(repoRoot, '.quimby', 'agents', agentId, 'handoff', 'out', 'bounced')
+}
+
+export function getAgentHandoffOutBouncedRecipientDir(
+  repoRoot: string,
+  agentId: string,
+  recipient: string,
+): string {
+  return join(repoRoot, '.quimby', 'agents', agentId, 'handoff', 'out', 'bounced', recipient)
+}
+
 // `out/draft/<recipient>` — the agent's authoring space. **Not scanned**: an agent writes a
 // parcel here, then publishes it with one atomic same-fs `mv` into `out/queued/`, so a partial
 // parcel never appears as queued (the race fix by construction). Addressed by recipient name.

@@ -115,7 +115,12 @@ export async function runDispatchCommand({
           `Skipping "${result.recipient}" — another dispatch is carrying it (left queued)`,
         )
       } else if (result.status === 'unknown') {
-        logger.warn(`Skipping "${result.recipient}" — no such agent (left queued to fix)`)
+        logger.warn(
+          result.bounced
+            ? `Bounced "${result.recipient}" — no such agent; moved to the sender's out/bounced/ ` +
+                '(its agent.sh reports it)'
+            : `Skipping "${result.recipient}" — no such agent (left queued to fix)`,
+        )
       } else {
         logger.warn(`Failed to deliver to "${result.recipient}" (left queued): ${result.error}`)
       }
