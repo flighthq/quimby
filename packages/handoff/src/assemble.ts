@@ -230,8 +230,11 @@ function localAssembleOps(repoDir: string): RepoAssembleOps {
     resolveSeed: () => git.revParse(repoDir, 'quimby/seed'),
     commitSubjects: async () =>
       (await git.log(repoDir, 'quimby/seed..HEAD', '%s')).split('\n').filter(Boolean),
-    workingTreeDiff: (base) =>
-      git.diffWorkingTree(repoDir, base, { binary: true, exclude: CAPTURE_EXCLUDE }),
+    streamWorkingTreeDiff: (base, onChunk) =>
+      git.streamWorkingTreeDiff(repoDir, base, onChunk, {
+        binary: true,
+        exclude: CAPTURE_EXCLUDE,
+      }),
     formatPatches: async (commitsDir) =>
       (await git.formatPatch(repoDir, 'quimby/seed', commitsDir)).map(
         (p) => p.split('/').pop() ?? '',
@@ -249,7 +252,10 @@ function remoteAssembleOps(transport: SSHTransport, rRepoDir: string): RepoAssem
       (await transport.exec(`git log quimby/seed..HEAD --format=%s`, cwd))
         .split('\n')
         .filter(Boolean),
-    workingTreeDiff: (base) => remoteWorkingTreeDiff(transport, rRepoDir, base),
+    streamWorkingTreeDiff: (base, onChunk) =>
+      withRemoteCapturedTree(transport, rRepoDir, base, (tree) =>
+        transport.execStream(`git diff --binary ${base} ${tree}`, onChunk, cwd),
+      ),
     formatPatches: async (commitsDir) => {
       const rTmpDir = `/tmp/quimby-handoff-${crypto.randomUUID()}`
       const pathspecs = ['.', ...CAPTURE_EXCLUDE.map((p) => `:(exclude)${p}`)]
@@ -264,20 +270,6 @@ function remoteAssembleOps(transport: SSHTransport, rRepoDir: string): RepoAssem
     },
     fullCommitLog: () => transport.exec(`git log quimby/seed..HEAD --format='%H|%s|%an|%aI'`, cwd),
   }
-}
-
-// Capture a remote agent's full working tree (committed + uncommitted + untracked)
-// vs `base` without making a commit — the SSH twin of git.diffWorkingTree. The
-// GIT_INDEX_FILE prefix must stay on one &&-chained exec so it survives across the
-// read-tree/add/write-tree steps (a fresh ssh shell per exec would lose it).
-async function remoteWorkingTreeDiff(
-  transport: SSHTransport,
-  rRepoDir: string,
-  base: string,
-): Promise<string> {
-  return withRemoteCapturedTree(transport, rRepoDir, base, (tree) =>
-    transport.exec(`git diff --binary ${base} ${tree}`, { cwd: rRepoDir }),
-  )
 }
 
 // Stage a remote agent's full working tree into a throwaway index, write a tree from it, and hand

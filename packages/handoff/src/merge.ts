@@ -5,7 +5,7 @@ import { silentReporter } from '@quimbyhq/reporter'
 import type { QuimbyState } from '@quimbyhq/types'
 
 import { applyHandoff, type ApplyMode } from './apply'
-import { discardHandoff, readHandoff } from './parcel'
+import { discardHandoff, readHandoffMeta } from './parcel'
 import { stageParcel } from './stage'
 
 export interface MergeAgentWorkOptions {
@@ -76,7 +76,7 @@ export async function mergeAgentWork(
       ).name
     : opts.agent
 
-  const { meta } = await readHandoff(repoRoot, name)
+  const meta = await readHandoffMeta(repoRoot, name)
   reporter.start(`Merging "${name}" (${mode} mode)`)
 
   const result = await applyHandoff({

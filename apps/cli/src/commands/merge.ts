@@ -19,7 +19,7 @@ import {
   discardHandoff,
   getWorkingParcelName,
   healAbandonedStaging,
-  readHandoff,
+  readHandoffMeta,
   stageParcel,
 } from '@quimbyhq/handoff'
 import { getStagingHandoffDir } from '@quimbyhq/paths'
@@ -271,7 +271,7 @@ export async function runMergeCommand({
     throw err
   }
 
-  const { meta } = await readHandoff(repoRoot, name)
+  const meta = await readHandoffMeta(repoRoot, name)
 
   // Crossing the boundary is an explicit act, so the one commit a squashed merge makes is
   // authored by the user: with no -m we open git's editor (prefilled with the suggested

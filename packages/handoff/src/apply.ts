@@ -1,4 +1,6 @@
-import { readdir, readFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
 
 import { ConflictError, QuimbyError } from '@quimbyhq/errors'
 import * as git from '@quimbyhq/git'
@@ -6,7 +8,7 @@ import { getStagingHandoffDir } from '@quimbyhq/paths'
 import { exists } from '@quimbyhq/utils'
 import { join } from 'pathe'
 
-import { readHandoff } from './parcel'
+import { readHandoffMeta } from './parcel'
 
 export type ApplyMode = 'squashed' | 'commits' | 'patch'
 
@@ -67,7 +69,7 @@ export async function applyHandoff(opts: {
 }): Promise<ApplyResult> {
   const { repoRoot, name, mode } = opts
   const dir = getStagingHandoffDir(repoRoot, name)
-  const { meta } = await readHandoff(repoRoot, name)
+  const meta = await readHandoffMeta(repoRoot, name)
 
   // Normalize to the repo's top level. `git apply` and `git add` are cwd-relative and ignore
   // paths outside the cwd, so running the merge from a subdirectory (e.g. `quimby merge`
@@ -295,9 +297,12 @@ export async function applyHandoff(opts: {
 
 // The number of files in a unified diff — one `diff --git` header per file. Used to report how
 // many uncommitted files `--commits` left on the agent without reading them into the target.
+// Line by line, never the whole file: the diff is the agent's full working tree and can be huge.
 async function countDiffFiles(diffPath: string): Promise<number> {
-  const content = await readFile(diffPath, 'utf8')
-  return (content.match(/^diff --git /gm) ?? []).length
+  let files = 0
+  const lines = createInterface({ input: createReadStream(diffPath), crlfDelay: Infinity })
+  for await (const line of lines) if (line.startsWith('diff --git ')) files++
+  return files
 }
 
 async function alreadyContainsCommittedPatches(

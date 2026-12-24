@@ -25,6 +25,7 @@ vi.mock('@quimbyhq/transport', async (importOriginal) => {
       exec: vi.fn(async () => ''),
       readFile: vi.fn(async () => ''),
       writeFile: vi.fn(),
+      ...streamingVia(),
       fileExists: vi.fn(async () => false),
       ensureDir: vi.fn(),
       rsyncFrom: vi.fn(),
@@ -34,6 +35,22 @@ vi.mock('@quimbyhq/transport', async (importOriginal) => {
 })
 
 let dir: string
+
+// The SSH diff capture streams through `execStream`; route it through the mock's own `exec` so a
+// test scripts one command table and records one call list for both.
+function streamingVia() {
+  return {
+    async execStream(
+      this: { exec: (cmd: string, opts?: unknown) => Promise<string> },
+      cmd: string,
+      onChunk: (text: string) => void,
+      opts?: unknown,
+    ) {
+      const out = await this.exec(cmd, opts)
+      if (out) onChunk(out)
+    },
+  }
+}
 
 async function configureGit(cwd: string) {
   await execa('git', ['config', 'user.email', 'test@test.com'], { cwd })
@@ -358,6 +375,7 @@ describe('assembleRemoteHandoff', () => {
       }),
       readFile: vi.fn(async () => ''),
       writeFile: vi.fn(),
+      ...streamingVia(),
       fileExists: vi.fn(async () => false),
       ensureDir: vi.fn(),
       rsyncFrom: vi.fn(),
@@ -452,6 +470,7 @@ describe('assembleRemoteHandoff', () => {
       }),
       readFile: vi.fn(async () => ''),
       writeFile: vi.fn(),
+      ...streamingVia(),
       fileExists: vi.fn(async () => false),
       ensureDir: vi.fn(),
       rsyncFrom: vi.fn(async (_remote: string, local: string) => {

@@ -27,8 +27,15 @@ function fakeOps(cfg: FakeConfig = {}): RepoAssembleOps {
   return {
     resolveSeed: async () => cfg.seed ?? 'seedcommit',
     commitSubjects: async () => cfg.subjects ?? [],
-    workingTreeDiff: async (base) =>
-      base === 'HEAD' ? (cfg.headDiff ?? '') : (cfg.seedDiff ?? ''),
+    streamWorkingTreeDiff: async (base, onChunk) => {
+      const text = base === 'HEAD' ? (cfg.headDiff ?? '') : (cfg.seedDiff ?? '')
+      // Split mid-text so the assembly is exercised against a diff arriving in pieces.
+      const mid = Math.floor(text.length / 2)
+      if (text) {
+        onChunk(text.slice(0, mid))
+        onChunk(text.slice(mid))
+      }
+    },
     formatPatches: async () => cfg.patchFiles ?? [],
     fullCommitLog: async () => cfg.commitLog ?? '',
   }
@@ -59,6 +66,31 @@ describe('assembleParcel', () => {
     expect(meta.name).toMatch(/^builder-[0-9a-f]{8}$/)
     expect(await exists(join(getStagingHandoffDir(dir, meta.name), 'squashed.diff'))).toBe(true)
     expect(meta.seedCommit).toBe('seedcommit')
+  })
+
+  it('names the streamed parcel exactly as contentDigest over the whole diff would', async () => {
+    const seedDiff = 'diff --git a/x b/x\n+ünïcode line\n'
+    const meta = await assembleParcel(
+      { repoRoot: dir, from: 'builder', note: 'hi', userDirected: true },
+      fakeOps({ seedDiff }),
+    )
+    expect(meta.name).toBe(parcelName('builder', contentDigest([seedDiff, 'hi', 'user-directed'])))
+    expect(await readText(join(getStagingHandoffDir(dir, meta.name), 'squashed.diff'))).toBe(
+      seedDiff,
+    )
+  })
+
+  it('leaves no capture file behind and drops a whitespace-only remainder', async () => {
+    const meta = await assembleParcel(
+      { repoRoot: dir, from: 'builder' },
+      fakeOps({ seedDiff: 'diff --git a b\n', subjects: ['one'], headDiff: '\n  \n' }),
+    )
+    const staged = getStagingHandoffDir(dir, meta.name)
+    expect(await exists(join(staged, 'uncommitted.diff'))).toBe(false)
+    const { readdir } = await import('node:fs/promises')
+    expect(
+      (await readdir(join(dir, '.quimby', 'staging'))).filter((f) => f.startsWith('.capture-')),
+    ).toEqual([])
   })
 
   it('embeds the resolved attestation into the parcel meta, keyed on the code source', async () => {

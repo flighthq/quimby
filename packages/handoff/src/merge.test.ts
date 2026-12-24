@@ -18,7 +18,7 @@ vi.mock('./apply', () => ({
   })),
 }))
 vi.mock('./parcel', () => ({
-  readHandoff: vi.fn(async () => ({ meta: { suggestedMessage: 'do the thing' } })),
+  readHandoffMeta: vi.fn(async () => ({ suggestedMessage: 'do the thing' })),
   discardHandoff: vi.fn(async () => {}),
 }))
 

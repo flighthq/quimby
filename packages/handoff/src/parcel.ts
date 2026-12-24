@@ -75,6 +75,19 @@ export async function healAbandonedStaging(
   return true
 }
 
+/**
+ * A staged parcel's manifest alone. Callers that only need `meta` use this rather than
+ * {@link readHandoff}, which loads the whole diff — arbitrarily large for an agent with untracked
+ * build output, and enough on its own to exhaust `quimby serve`'s heap during auto-integration.
+ */
+export async function readHandoffMeta(repoRoot: string, name: string): Promise<HandoffMeta> {
+  const metaPath = join(getStagingHandoffDir(repoRoot, name), 'meta.yaml')
+  if (!(await exists(metaPath))) {
+    throw new HandoffError(`Handoff "${name}" not found`, name)
+  }
+  return readYaml<HandoffMeta>(metaPath)
+}
+
 export async function readHandoff(
   repoRoot: string,
   name: string,

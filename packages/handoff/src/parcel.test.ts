@@ -16,7 +16,13 @@ import { execa } from 'execa'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { assembleHandoff } from './assemble'
-import { deliverHandoff, discardHandoff, healAbandonedStaging, readHandoff } from './parcel'
+import {
+  deliverHandoff,
+  discardHandoff,
+  healAbandonedStaging,
+  readHandoff,
+  readHandoffMeta,
+} from './parcel'
 
 vi.mock('@quimbyhq/transport', async (importOriginal) => {
   const actual = await importOriginal()
@@ -288,5 +294,20 @@ describe('readHandoff', () => {
 
   it('throws when the parcel does not exist', async () => {
     await expect(readHandoff(dir, 'nonexistent-parcel')).rejects.toThrow('not found')
+  })
+})
+
+describe('readHandoffMeta', () => {
+  it('returns the manifest of a staged parcel', async () => {
+    const agentRepoDir = await setupAgentRepo(dir, 'alice')
+    await withFeatureCommit(agentRepoDir)
+    const created = await assembleHandoff({ repoRoot: dir, from: 'alice', codeSourceId: 'alice' })
+    const meta = await readHandoffMeta(dir, created.name)
+    expect(meta.name).toBe(created.name)
+    expect(meta.from).toBe('alice')
+  })
+
+  it('throws when the parcel does not exist', async () => {
+    await expect(readHandoffMeta(dir, 'nonexistent-parcel')).rejects.toThrow('not found')
   })
 })

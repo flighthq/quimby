@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto'
-import { rm } from 'node:fs/promises'
+import { createHash, type Hash } from 'node:crypto'
+import { closeSync, openSync, writeSync } from 'node:fs'
+import { rename, rm, unlink } from 'node:fs/promises'
 
 import { HandoffError } from '@quimbyhq/errors'
-import { getStagingHandoffDir } from '@quimbyhq/paths'
+import { getStagingDir, getStagingHandoffDir } from '@quimbyhq/paths'
 import type { AgentAttestation, CommitMeta, HandoffMeta } from '@quimbyhq/types'
 import { ensureDir, writeText, writeYaml } from '@quimbyhq/utils'
 import { join } from 'pathe'
@@ -18,8 +19,12 @@ export interface RepoAssembleOps {
   resolveSeed(): Promise<string>
   /** Subjects of the agent's commits past seed (`quimby/seed..HEAD`, newest first). */
   commitSubjects(): Promise<string[]>
-  /** Full working-tree diff (committed + uncommitted + untracked) vs `base`, binary-safe. */
-  workingTreeDiff(base: string): Promise<string>
+  /**
+   * Full working-tree diff (committed + uncommitted + untracked) vs `base`, binary-safe, handed to
+   * `onChunk` as it is produced. Streamed rather than returned because an agent's untracked build
+   * output can make it larger than the host process can hold.
+   */
+  streamWorkingTreeDiff(base: string, onChunk: (text: string) => void): Promise<void>
   /** Write the agent's commits as patches into `commitsDir`; return their basenames, sorted. */
   formatPatches(commitsDir: string): Promise<string[]>
   /** `git log quimby/seed..HEAD` in the `%H|%s|%an|%aI` shape {@link parseCommits} expects. */
@@ -63,29 +68,34 @@ export async function assembleParcel(
 
   const seedCommit = await ops.resolveSeed()
   const subjects = await ops.commitSubjects()
-  const squashedDiff = await ops.workingTreeDiff('quimby/seed')
-  const hasCode = squashedDiff.trim().length > 0
-  if (!hasCode && !opts.note) {
-    throw new HandoffError(`Nothing to hand off from "${from}" — no changes since seed and no note`)
+  // The diff goes to disk as it arrives — never into memory — hashed on the way so the parcel's
+  // content-derived name is known by the time it is complete.
+  const capturePath = join(getStagingDir(repoRoot), `.capture-${crypto.randomUUID()}.diff`)
+  await ensureDir(getStagingDir(repoRoot))
+  const digest = createHash('sha256')
+  let hasCode: boolean
+  try {
+    hasCode = await captureDiffToFile(ops, 'quimby/seed', capturePath, digest)
+    if (!hasCode && !opts.note) {
+      throw new HandoffError(
+        `Nothing to hand off from "${from}" — no changes since seed and no note`,
+      )
+    }
+  } catch (err) {
+    await rm(capturePath, { force: true })
+    throw err
   }
 
-  const name =
-    opts.name ??
-    parcelName(
-      from,
-      contentDigest([
-        squashedDiff,
-        opts.note ?? '',
-        opts.userDirected ? 'user-directed' : 'ordinary',
-      ]),
-    )
+  // Byte-identical to contentDigest([diff, note, class]): the parts are NUL-joined.
+  digest.update(`\0${opts.note ?? ''}\0${opts.userDirected ? 'user-directed' : 'ordinary'}`)
+  const name = opts.name ?? parcelName(from, digest.digest('hex'))
   const dir = getStagingHandoffDir(repoRoot, name)
   await rm(dir, { recursive: true, force: true })
   await ensureDir(dir)
 
   let commits: CommitMeta[] = []
   if (hasCode) {
-    await writeText(join(dir, 'squashed.diff'), squashedDiff)
+    await rename(capturePath, join(dir, 'squashed.diff'))
     if (subjects.length > 0) {
       // Committed history (for `apply --commits`), plus the uncommitted remainder so
       // that mode loses nothing of the working tree.
@@ -93,9 +103,11 @@ export async function assembleParcel(
       await ensureDir(commitsDir)
       const patchFiles = await ops.formatPatches(commitsDir)
       commits = parseCommits(await ops.fullCommitLog(), patchFiles)
-      const remainder = await ops.workingTreeDiff('HEAD')
-      if (remainder.trim()) await writeText(join(dir, 'uncommitted.diff'), remainder)
+      const remainderPath = join(dir, 'uncommitted.diff')
+      if (!(await captureDiffToFile(ops, 'HEAD', remainderPath))) await unlink(remainderPath)
     }
+  } else {
+    await rm(capturePath, { force: true })
   }
   if (opts.note) await writeText(join(dir, 'README.md'), opts.note)
 
@@ -185,4 +197,29 @@ function buildMeta(opts: {
     commits: opts.commits,
     attestation: opts.attestation,
   }
+}
+
+/**
+ * Stream `base`'s working-tree diff into `path` (and `digest`, when given), returning whether it
+ * carried anything but whitespace — the `diff.trim().length > 0` test, without holding the diff.
+ * Writes are synchronous so a fast producer can never queue chunks in memory behind the disk.
+ */
+async function captureDiffToFile(
+  ops: RepoAssembleOps,
+  base: string,
+  path: string,
+  digest?: Hash,
+): Promise<boolean> {
+  const fd = openSync(path, 'w')
+  let hasContent = false
+  try {
+    await ops.streamWorkingTreeDiff(base, (text) => {
+      digest?.update(text)
+      if (!hasContent && text.trim()) hasContent = true
+      writeSync(fd, text)
+    })
+  } finally {
+    closeSync(fd)
+  }
+  return hasContent
 }
