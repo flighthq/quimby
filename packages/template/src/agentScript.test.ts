@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -889,6 +897,47 @@ describe('renderAgentScript bulk inbox close', () => {
     expect(existsSync(join(root, 'handoff', 'in', 'processed', 'never-read'))).toBe(true)
     // Naming it IS engagement, so the host GC may sweep it — otherwise the archive never drains.
     expect(readFileSync(join(root, 'handoff', 'in', '.opened'), 'utf-8')).toContain('never-read')
+  })
+
+  // The host measures retention from the processed dir's mtime, and `mv` keeps the old one — so a
+  // parcel delivered long ago would be swept on the next sync without this.
+  it.runIf(posix)('stamps a closed parcel with the time it was closed', () => {
+    const root = makeAgentWorkspace()
+    drop(root, 'old-parcel')
+    const received = join(root, 'handoff', 'in', 'received', 'old-parcel')
+    const longAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
+    utimesSync(received, longAgo, longAgo)
+    runSh(root, ['inbox', 'done', 'old-parcel'])
+    const closed = statSync(join(root, 'handoff', 'in', 'processed', 'old-parcel'))
+    expect(Date.now() - closed.mtimeMs).toBeLessThan(60_000)
+  })
+
+  it.runIf(posix)(
+    'deletes a named parcel at once with --delete, keeping its name for replies',
+    () => {
+      const root = makeAgentWorkspace()
+      drop(root, 'fresh')
+      drop(root, 'closed-earlier')
+      runSh(root, ['inbox', 'done', 'closed-earlier'])
+      runSh(root, ['inbox', 'done', 'fresh', 'closed-earlier', '--delete'])
+      for (const tray of ['received', 'processed']) {
+        expect(existsSync(join(root, 'handoff', 'in', tray, 'fresh'))).toBe(false)
+        expect(existsSync(join(root, 'handoff', 'in', tray, 'closed-earlier'))).toBe(false)
+      }
+      const ledger = readFileSync(join(root, 'handoff', 'in', 'processed.ledger'), 'utf-8')
+      expect(ledger).toContain('fresh')
+      expect(ledger).toContain('closed-earlier')
+    },
+  )
+
+  it.runIf(posix)('refuses a bulk delete', () => {
+    const root = makeAgentWorkspace()
+    drop(root, 'keep-me')
+    runSh(root, ['inbox', 'show', 'keep-me'])
+    const { status, stderr } = runShFail(root, ['inbox', 'done', '--all', '--delete'])
+    expect(status).not.toBe(0)
+    expect(stderr).toContain('refused')
+    expect(existsSync(join(root, 'handoff', 'in', 'received', 'keep-me'))).toBe(true)
   })
 })
 

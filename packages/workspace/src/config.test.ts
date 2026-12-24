@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import {
   collectConfigWarnings,
   getFocusGraceSeconds,
+  getMailboxRetentionMs,
   getUserConfigPath,
   isHostAliasBound,
   loadQuimbyConfig,
@@ -210,6 +211,19 @@ describe('getFocusGraceSeconds', () => {
   it('falls back rather than disabling the guard, since too-short is the dangerous direction', () => {
     expect(getFocusGraceSeconds({ focusGrace: 'soon' })).toBe(45)
     expect(getFocusGraceSeconds({ focusGrace: '0s' })).toBe(45)
+  })
+})
+
+describe('getMailboxRetentionMs', () => {
+  it('defaults to 7 days', () => {
+    expect(getMailboxRetentionMs({})).toBe(7 * 24 * 60 * 60 * 1000)
+    expect(getMailboxRetentionMs(undefined)).toBe(7 * 24 * 60 * 60 * 1000)
+  })
+
+  it('parses a duration, accepts 0, and falls back on nonsense rather than sweeping', () => {
+    expect(getMailboxRetentionMs({ mailboxRetention: '48h' })).toBe(48 * 60 * 60 * 1000)
+    expect(getMailboxRetentionMs({ mailboxRetention: 0 })).toBe(0)
+    expect(getMailboxRetentionMs({ mailboxRetention: 'soon' })).toBe(7 * 24 * 60 * 60 * 1000)
   })
 })
 

@@ -196,6 +196,16 @@ export interface QuimbyConfig {
    * draft and submits it, so raise it rather than lower it if you compose slowly.
    */
   focusGrace?: string | number
+  /**
+   * How long a processed parcel is kept after the agent marks it done, before `quimby sync` sweeps
+   * it (`7d`, `48h`, or a bare number of MINUTES). Defaults to 7 days; `0` sweeps on the next sync.
+   *
+   * Sync runs often — the server delivers the base to every agent whenever a watched branch moves,
+   * which with `integrate:` is every landing — so sweeping on every sync deleted a parcel minutes
+   * after it was closed. Agents learned to leave parcels open just to keep them, which defeats the
+   * inbox. An agent that wants one gone now says so: `./agent.sh inbox done <parcel> --delete`.
+   */
+  mailboxRetention?: string | number
 
   /**
    * How long the server holds a pending wake so that parcels arriving close together become ONE

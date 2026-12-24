@@ -1,4 +1,4 @@
-import { appendFile, readdir, readFile, rm } from 'node:fs/promises'
+import { appendFile, readdir, readFile, rm, stat } from 'node:fs/promises'
 
 import { QuimbyError } from '@quimbyhq/errors'
 import * as git from '@quimbyhq/git'
@@ -28,6 +28,7 @@ import type { AgentCoordinationEdges, AgentState, QuimbyState } from '@quimbyhq/
 import { isSSH } from '@quimbyhq/types'
 import { withDirLock } from '@quimbyhq/utils'
 import {
+  getMailboxRetentionMs,
   loadQuimbyConfig,
   loadState,
   resolveAgentInstructions,
@@ -379,7 +380,8 @@ async function syncAgentUnlocked(
 
   // GC the delivery/processing caches now that the agent has advanced — folded into sync per
   // the courier-not-post-office model. Best-effort: a prune failure never fails the sync.
-  await pruneAgentMailboxCaches(repoRoot, agent, state.id).catch(() => {})
+  const retainMs = getMailboxRetentionMs(await loadQuimbyConfig(repoRoot).catch(() => undefined))
+  await pruneAgentMailboxCaches(repoRoot, agent, state.id, retainMs).catch(() => {})
 
   return { ...result, edgesUpdated: reconciled }
 }
@@ -506,11 +508,18 @@ export function applyAgentCoordinationEdges(
  * without ever being opened (unread work that only looks archived). Sweeping the second destroys
  * the parcel — note, diff and all — and the agent has no way to notice, because the reminder sweep
  * watches only `in/received`. The agent's `.opened` ledger is what distinguishes them.
+ *
+ * A processed parcel is also kept until it has been done for `retainMs` (the `mailboxRetention`
+ * config, measured from the parcel dir's mtime, which `agent.sh inbox done` touches). Sync runs
+ * whenever the base moves, so without the window a parcel vanished minutes after being closed and
+ * agents left parcels open to keep them. `0` sweeps everything engaged; an agent that wants one gone
+ * at once deletes it itself with `inbox done --delete`.
  */
 export async function pruneAgentMailboxCaches(
   repoRoot: string,
   agent: Readonly<AgentState>,
   stateId: string,
+  retainMs = 0,
 ): Promise<void> {
   // Record the processed parcel NAMES before sweeping them. The parcels carry diffs and are pure
   // cache, but the reply-interrupt correlation asks "did I ever receive this?" — so wiping them
@@ -521,13 +530,22 @@ export async function pruneAgentMailboxCaches(
     const processed = remoteAgentHandoffInProcessedDir(stateId, agent.id, base)
     const ledger = remoteAgentHandoffInProcessedLedgerPath(stateId, agent.id, base)
     const opened = remoteAgentHandoffInOpenedLedgerPath(stateId, agent.id, base)
-    // Remove each processed parcel individually, skipping any name absent from `.opened`. A blanket
-    // `rm -rf` on the directory cannot express the exemption, and the loop stays one round trip.
+    // Remove each processed parcel individually, skipping any name absent from `.opened` and any
+    // done more recently than the retention window. A blanket `rm -rf` on the directory cannot
+    // express either exemption, and the loop stays one round trip. `find -mmin` is the portable age
+    // test (GNU and BSD both have it); the window is rounded UP to whole minutes, so a parcel is
+    // never swept early.
+    const retainMinutes = Math.ceil(retainMs / 60_000)
+    const ageCheck =
+      retainMinutes > 0
+        ? `[ -n "$(find "$d" -maxdepth 0 -mmin +${retainMinutes} 2>/dev/null)" ] || continue; `
+        : ''
     await getSSHTransport(agent.location).exec(
       `rm -rf ${remoteAgentHandoffOutSentDir(stateId, agent.id, base)}; ` +
         `if [ -d ${processed} ]; then ` +
         `for d in ${processed}/*/; do [ -d "$d" ] || continue; n=$(basename "$d"); ` +
         `grep -qxF "$n" ${opened} 2>/dev/null || continue; ` +
+        ageCheck +
         `printf '%s\\n' "$n" >> ${ledger}; rm -rf "$d"; done; fi`,
     )
     return
@@ -535,7 +553,16 @@ export async function pruneAgentMailboxCaches(
   const processedDir = getAgentHandoffInProcessedDir(repoRoot, agent.id)
   const names = await readdir(processedDir).catch(() => [] as string[])
   const engaged = await readOpenedLedger(getAgentHandoffInOpenedLedgerPath(repoRoot, agent.id))
-  const sweepable = names.filter((n) => engaged.has(n))
+  const cutoff = Date.now() - retainMs
+  const sweepable: string[] = []
+  for (const name of names) {
+    if (!engaged.has(name)) continue
+    const doneAt = await stat(join(processedDir, name)).then(
+      (s) => s.mtimeMs,
+      () => Number.POSITIVE_INFINITY,
+    )
+    if (retainMs === 0 || doneAt <= cutoff) sweepable.push(name)
+  }
   if (sweepable.length > 0) {
     await appendFile(
       getAgentHandoffInProcessedLedgerPath(repoRoot, agent.id),

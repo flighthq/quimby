@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -402,6 +402,34 @@ describe('pruneAgentMailboxCaches', () => {
     expect(await exists(join(agentDir, 'assignment.md'))).toBe(true)
   })
 
+  it('keeps a processed parcel until it has been done for the retention window', async () => {
+    const processed = getAgentHandoffInProcessedDir(dir, 'gc-id')
+    await mkdir(join(processed, 'closed-long-ago'), { recursive: true })
+    await mkdir(join(processed, 'closed-just-now'), { recursive: true })
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
+    await utimes(join(processed, 'closed-long-ago'), tenDaysAgo, tenDaysAgo)
+    await markOpened('gc-id', 'closed-long-ago', 'closed-just-now')
+    const state = await loadState(dir)
+    state.agents.led = { id: 'gc-id', name: 'led', location: { type: 'local' } } as AgentState
+
+    await pruneAgentMailboxCaches(dir, state.agents.led, state.id, 7 * 24 * 60 * 60 * 1000)
+
+    expect(await exists(join(processed, 'closed-long-ago'))).toBe(false)
+    // Closed minutes ago: a sync that runs because the base moved must not take it from the agent.
+    expect(await exists(join(processed, 'closed-just-now'))).toBe(true)
+  })
+
+  it('applies the retention window to the remote sweep as a find -mmin age test', async () => {
+    const { transport, calls } = fakeSSHTransport('')
+    mockedGetSSH.mockReturnValue(transport)
+    await registerSSHAgent('remo', 'remo-id', 'seed-sha')
+    const agent = (await loadState(dir)).agents.remo
+
+    await pruneAgentMailboxCaches(dir, agent, 'proj-id', 7 * 24 * 60 * 60 * 1000)
+
+    expect(calls.some((c) => c.includes('-mmin +10080'))).toBe(true)
+  })
+
   it('rm -rf the remote out/sent and in/processed over transport for an SSH agent', async () => {
     const { transport, calls } = fakeSSHTransport('')
     mockedGetSSH.mockReturnValue(transport)
@@ -491,19 +519,24 @@ describe('syncAgent', () => {
   it('prunes the out/sent and in/processed caches after a successful sync', async () => {
     await registerLocalAgentClone('gc', 'gc-id')
     await mkdir(join(getAgentHandoffOutSentDir(dir, 'gc-id'), 'reviewer'), { recursive: true })
-    await mkdir(join(getAgentHandoffInProcessedDir(dir, 'gc-id'), 'builder-abc'), {
-      recursive: true,
-    })
+    const processed = getAgentHandoffInProcessedDir(dir, 'gc-id')
+    await mkdir(join(processed, 'builder-abc'), { recursive: true })
+    await mkdir(join(processed, 'builder-recent'), { recursive: true })
+    // Past the default 7-day retention window; `builder-recent` was closed just now.
+    const longAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+    await utimes(join(processed, 'builder-abc'), longAgo, longAgo)
     const { getAgentHandoffInOpenedLedgerPath } = await import('@quimbyhq/paths')
-    await writeFile(getAgentHandoffInOpenedLedgerPath(dir, 'gc-id'), 'builder-abc\n')
+    await writeFile(
+      getAgentHandoffInOpenedLedgerPath(dir, 'gc-id'),
+      'builder-abc\nbuilder-recent\n',
+    )
     await advanceHost('feature')
 
     await syncAgent(dir, 'gc')
 
     expect(await exists(getAgentHandoffOutSentDir(dir, 'gc-id'))).toBe(false)
-    expect(await exists(join(getAgentHandoffInProcessedDir(dir, 'gc-id'), 'builder-abc'))).toBe(
-      false,
-    )
+    expect(await exists(join(processed, 'builder-abc'))).toBe(false)
+    expect(await exists(join(processed, 'builder-recent'))).toBe(true)
   })
 
   it('throws a clear error when the sync ref does not resolve', async () => {

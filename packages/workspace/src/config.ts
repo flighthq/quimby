@@ -316,6 +316,12 @@ export function collectConfigWarnings(config: Readonly<QuimbyConfig>): string[] 
         `${DEFAULT_FOCUS_GRACE_SECONDS}s). Valid: 45s | 2m | 1h, or a bare number of minutes.`,
     )
   }
+  if (config.mailboxRetention !== undefined && parseDuration(config.mailboxRetention) === null) {
+    warnings.push(
+      `mailboxRetention: "${config.mailboxRetention}" is not a duration — ignored (falls back to ` +
+        '7d). Valid: 7d | 48h | 0, or a bare number of minutes.',
+    )
+  }
   for (const [name, value] of focusSettings(config)) {
     if (typeof value === 'string' && !normalizeFocusPolicy(value)) {
       warnings.push(
@@ -384,6 +390,16 @@ export function resolveFocusPolicy(
 export function getFocusGraceSeconds(config: Readonly<QuimbyConfig> | undefined): number {
   const parsed = parseDuration(config?.focusGrace)
   return parsed !== null && parsed > 0 ? Math.round(parsed / 1000) : DEFAULT_FOCUS_GRACE_SECONDS
+}
+
+/**
+ * How long a processed parcel survives after it was marked done, in milliseconds, before
+ * `quimby sync` sweeps it. `0` is a supported answer (sweep on the next sync); an unparseable value
+ * falls back to the default rather than to zero, since the cheap mistake is keeping a parcel longer.
+ */
+export function getMailboxRetentionMs(config: Readonly<QuimbyConfig> | undefined): number {
+  const parsed = parseDuration(config?.mailboxRetention)
+  return parsed !== null && parsed >= 0 ? parsed : DEFAULT_MAILBOX_RETENTION_MS
 }
 
 /**
@@ -591,6 +607,8 @@ function defined<T extends object>(value: T | undefined): Partial<T> {
 // Long enough that a pause to think mid-prompt still holds; short enough that watching an agent
 // work stops holding almost at once. See getFocusGraceSeconds.
 const DEFAULT_FOCUS_GRACE_SECONDS = 45
+
+const DEFAULT_MAILBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 // Two to three poll cycles at the default 5s interval: long enough to absorb a burst that arrives
 // across consecutive cycles, short enough that a delegated task still feels immediate.
