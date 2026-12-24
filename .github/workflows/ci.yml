@@ -71,7 +71,7 @@ jobs:
 
     permissions:
       contents: read
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing (OIDC) and provenance
 
     concurrency:
       group: snapshot
@@ -90,6 +90,12 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
 
+      # Trusted publishing (OIDC, no stored token) needs npm 11.5.1+, newer than the npm that ships
+      # with Node 22. npmjs.com trusts this workflow FILE by name: renaming it breaks publishing
+      # until the trusted publisher entry on the package is updated to match.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1
+
       - run: npm ci
 
       - name: Compute the snapshot version
@@ -106,8 +112,8 @@ jobs:
 
       - name: Publish
         run: npm run release -- --no-build --tag "${{ steps.snapshot.outputs.tag }}"
+        # Authenticates by OIDC (the job's id-token permission), not a token secret.
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           # Provenance requires a PUBLIC repo — on a private one npm rejects the publish outright.
           # Deriving it from the repo's own visibility means this workflow does not have to be
           # edited when quimby goes public, and never fails for a reason unrelated to the build.
