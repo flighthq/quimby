@@ -19,11 +19,14 @@ import {
 } from '@quimbyhq/utils'
 import type { RemoteDiskUsage, RemoteWorkspaceOwnership } from '@quimbyhq/workspace'
 import {
+  getMailboxRetentionMs,
   getRemoteDiskUsage,
   getRemoteHostOverview,
+  getRemoteWorkspaceExpiredParcelKb,
   getRemoteWorkspaceLabel,
   getRemoteWorkspaceLastActiveAt,
   getRemoteWorkspaceLiveCount,
+  getRemoteWorkspaceMailboxKb,
   getRemoteWorkspaceReclaimableKb,
   getRemoteWorkspaceUnlandedWork,
   listRemoteAgentIds,
@@ -35,6 +38,7 @@ import {
   readStoredState,
   remoteDiskWarning,
   remoteSandboxShellRunner,
+  removeRemoteExpiredParcels,
   removeRemoteReclaimableDirs,
   removeRemoteStrayCaches,
   removeRemoteWorkspace,
@@ -94,7 +98,7 @@ export default defineCommand({
       meta: {
         name: 'clean-remote',
         description:
-          'Reclaim build output on a remote host — git-ignored directories in agent clones, and cargo/zig caches agents keep beside them — never work',
+          'Reclaim build output on a remote host — git-ignored directories in agent clones, cargo/zig caches agents keep beside them, and processed parcels past mailboxRetention — never work',
       },
       args: {
         host: {
@@ -336,6 +340,9 @@ export async function runStorageCleanRemoteCommand({
   }
   const cacheIdleMinutes = Math.ceil(cacheIdleMs / 60_000)
   const { location, config, agentNames } = await resolveRemoteStorageContext(args.host)
+  // This project's window, applied to every workspace on the host: another project's config is not
+  // readable from here, and the default is what an unconfigured one uses anyway.
+  const retentionMinutes = Math.ceil(getMailboxRetentionMs(config) / 60_000)
   // Said first and said plainly: whether this run deletes anything is the one fact the reader must
   // not have to infer from the wording of the summary at the end.
   logger.info(
@@ -366,6 +373,7 @@ export async function runStorageCleanRemoteCommand({
   )
   let freedKb = 0
   let skippedKb = 0
+  let mailboxFreedKb = 0
   await scanWithProgress(
     targets,
     async (workspace) => {
@@ -376,13 +384,15 @@ export async function runStorageCleanRemoteCommand({
         total: false,
         liveSessions: overview.liveSessions,
         cacheIdleMinutes,
+        mailboxRetentionMinutes: retentionMinutes,
       })
       let workspaceKb = 0
       let workspaceSkippedKb = 0
       const lines: string[] = []
       for (const agent of usage.agents) {
         const strays = agent.strayCaches ?? []
-        if (sumKb(agent.reclaimable) + sumKb(strays) === 0) continue
+        const expired = agent.expiredParcels ?? []
+        if (sumKb(agent.reclaimable) + sumKb(strays) + sumKb(expired) === 0) continue
         const name = describeRemoteAgent(agent, agentNames)
         // An in-flight agent is never cleaned by default: not one with a session, and not one that
         // was active moments ago without one (a session that just ended, a build run some other
@@ -421,12 +431,34 @@ export async function runStorageCleanRemoteCommand({
           )
           eligible = eligible.filter((cache) => removed.includes(cache.path))
         }
+        // Expired parcels are exactly what the next sync would sweep, on a live agent as much as an
+        // idle one, so no activity guard applies — only the retention window, re-checked on the host.
+        let sweptParcels = expired
+        if (force && expired.length > 0) {
+          const { removed } = await removeRemoteExpiredParcels(
+            location,
+            workspace.id,
+            agent.id,
+            expired.map((parcel) => parcel.name),
+            { retentionMinutes },
+          )
+          sweptParcels = expired.filter((parcel) => removed.includes(parcel.name))
+        }
         const cleaned = [
           ...(skip ? [] : agent.reclaimable.map((dir) => ({ ...dir, path: `repo/${dir.path}` }))),
           ...eligible,
+          ...(sweptParcels.length > 0
+            ? [
+                {
+                  path: `${sweptParcels.length} expired parcel(s) in handoff/in/processed`,
+                  sizeKb: sumKb(sweptParcels),
+                },
+              ]
+            : []),
         ].sort((a, b) => b.sizeKb - a.sizeKb)
         const cleanedKb = sumKb(cleaned)
-        const keptKb = sumKb(agent.reclaimable) + sumKb(strays) - cleanedKb
+        mailboxFreedKb += sumKb(sweptParcels)
+        const keptKb = sumKb(agent.reclaimable) + sumKb(strays) + sumKb(expired) - cleanedKb
         workspaceKb += cleanedKb
         workspaceSkippedKb += keptKb
         if (cleaned.length > 0) {
@@ -468,11 +500,16 @@ export async function runStorageCleanRemoteCommand({
     if (freedKb > 0) {
       logger.info(
         `Preview only — nothing was deleted. --force would delete ${formatByteSizeKb(freedKb)} of ` +
-          'build output: the directories listed above (git-ignored ones in repo/, and build caches beside it).',
+          'build output: the directories listed above (git-ignored ones in repo/, and build caches beside it)' +
+          (mailboxFreedKb > 0
+            ? `, including ${formatByteSizeKb(mailboxFreedKb)} of processed parcels closed more than ` +
+              `${formatDuration(retentionMinutes * 60_000)} ago (mailboxRetention) — the ones the ` +
+              'next `quimby sync` would sweep.'
+            : '.'),
       )
       logger.info(
         'It keeps everything else: source files, commits, uncommitted changes, ignored files like ' +
-          '.env and keys, and nested repositories.',
+          '.env and keys, nested repositories, and any parcel an agent has not opened.',
       )
     } else {
       logger.info('Preview only — nothing was deleted, and there is no idle build output to free.')
@@ -487,7 +524,9 @@ export async function runStorageCleanRemoteCommand({
       overview.disk && after
         ? ` "${args.host}" free space: ${formatByteSizeKb(overview.disk.availKb)} → ${formatByteSizeKb(after.availKb)}.`
         : ''
-    logger.success(`Freed ${formatByteSizeKb(freedKb)} of build output.${delta}`)
+    const mailboxNote =
+      mailboxFreedKb > 0 ? ` (${formatByteSizeKb(mailboxFreedKb)} of it expired parcels)` : ''
+    logger.success(`Freed ${formatByteSizeKb(freedKb)} of build output${mailboxNote}.${delta}`)
     logger.info(
       'Agents rebuild it on their next build. Source files, commits and uncommitted changes were kept.',
     )
@@ -519,7 +558,9 @@ export async function runStorageListRemoteCommand({
   const now = Date.now()
   let totalKb = 0
   let reclaimableKb = 0
+  let expiredKb = 0
   let unclaimedKb = 0
+  const retentionMinutes = Math.ceil(getMailboxRetentionMs(config) / 60_000)
   const dormant: string[] = []
   await scanWithProgress(
     workspaces,
@@ -527,16 +568,20 @@ export async function runStorageListRemoteCommand({
       scanRemoteWorkspaceUsage(location, workspace.id, {
         sizes,
         liveSessions: overview.liveSessions,
+        mailboxRetentionMinutes: retentionMinutes,
       }),
     (usage, workspace) => {
       if (!usage.present) return
       const owner = describeRemoteOwner(workspace.id, ownership)
       const reclaim = getRemoteWorkspaceReclaimableKb(usage)
+      const mailboxKb = getRemoteWorkspaceMailboxKb(usage)
+      const expired = getRemoteWorkspaceExpiredParcelKb(usage)
       const liveCount = getRemoteWorkspaceLiveCount(usage)
       const work = getRemoteWorkspaceUnlandedWork(usage)
       const lastActive = getRemoteWorkspaceLastActiveAt(usage)
       totalKb += usage.sizeKb ?? 0
       reclaimableKb += reclaim
+      expiredKb += expired
       if (!ownership.claimed.has(workspace.id) && workspace.id !== ownership.activeId) {
         unclaimedKb += usage.sizeKb ?? 0
       }
@@ -552,9 +597,18 @@ export async function runStorageListRemoteCommand({
         workspace.agents === undefined ? 'no agents dir' : `${workspace.agents} agent(s)`,
         ...(liveCount > 0 ? [`${liveCount} live`] : []),
       ].join(', ')
+      // The mailbox is named only once it is worth a glance: a few KB of notes is every workspace.
+      const parts = [
+        ...(reclaim > 0 ? [`${formatByteSizeKb(reclaim)} build output`] : []),
+        ...(mailboxKb >= MAILBOX_NOTABLE_KB
+          ? [
+              `${formatByteSizeKb(mailboxKb)} mailbox` +
+                (expired > 0 ? `, ${formatByteSizeKb(expired)} expired` : ''),
+            ]
+          : []),
+      ]
       const size = sizes
-        ? `  ${formatByteSizeKb(usage.sizeKb)}` +
-          (reclaim > 0 ? ` (${formatByteSizeKb(reclaim)} build output)` : '')
+        ? `  ${formatByteSizeKb(usage.sizeKb)}` + (parts.length > 0 ? ` (${parts.join('; ')})` : '')
         : ''
       console.log(`${describeRemoteWorkspace(workspace)}  ${flags}${size}`)
       if (usage.agents.length > 0) {
@@ -575,9 +629,15 @@ export async function runStorageListRemoteCommand({
         `${formatByteSizeKb(reclaimableKb)} is git-ignored build output.`,
     )
   }
-  if (reclaimableKb > 0) {
+  if (reclaimableKb > 0 || expiredKb > 0) {
+    const what =
+      reclaimableKb > 0 && expiredKb > 0
+        ? 'build output and expired parcels'
+        : reclaimableKb > 0
+          ? 'build output'
+          : `${formatByteSizeKb(expiredKb)} of expired parcels (closed over ${formatDuration(retentionMinutes * 60_000)} ago)`
     logger.info(
-      `Reclaim build output without touching work: \`quimby storage clean-remote --host ${args.host}\` (previews first).`,
+      `Reclaim ${what} without touching work: \`quimby storage clean-remote --host ${args.host}\` (previews first).`,
     )
   }
   if (dormant.length > 0) {
@@ -988,6 +1048,9 @@ const PROGRESS_TICK_MS = 2_500
 // When `list-remote` starts pointing at dormant lanes. A hint threshold, not a policy — the
 // sweep itself always takes an explicit --idle.
 const DORMANT_HINT_MS = 30 * 86_400_000
+
+// A mailbox under this is notes and small diffs, true of every workspace, so it is not called out.
+const MAILBOX_NOTABLE_KB = 100 * 1024
 
 function sumKb(dirs: ReadonlyArray<{ sizeKb: number }>): number {
   return dirs.reduce((sum, dir) => sum + dir.sizeKb, 0)

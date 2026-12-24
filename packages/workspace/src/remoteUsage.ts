@@ -5,6 +5,8 @@ import { getSSHTransport, sq } from '@quimbyhq/transport'
 import type { QuimbyConfig, SSHLocation } from '@quimbyhq/types'
 import { formatByteSizeKb, formatDuration, parseByteSizeKb } from '@quimbyhq/utils'
 
+import { getMailboxRetentionMs } from './config'
+
 /** One git-ignored directory in an agent's clone — build output that a rebuild regenerates. */
 export interface RemoteReclaimableDir {
   /** Relative to the agent's `repo/`, no trailing slash. */
@@ -41,6 +43,20 @@ export interface RemoteAgentUsage {
   reclaimable: RemoteReclaimableDir[]
   /** Caches beside `repo/`; only set by a sized scan that found some. */
   strayCaches?: RemoteStrayCache[]
+  /** The whole `handoff/` mailbox, in KB; only set by a sized scan. */
+  mailboxKb?: number
+  /**
+   * Processed parcels past the mailbox retention window that the agent opened — exactly what the
+   * next `quimby sync` would sweep. Only set by a sized scan that found some.
+   */
+  expiredParcels?: RemoteExpiredParcel[]
+}
+
+/** A processed parcel `quimby sync` would sweep: opened by the agent and done past retention. */
+export interface RemoteExpiredParcel {
+  /** The parcel's directory name under `handoff/in/processed/`. */
+  name: string
+  sizeKb: number
 }
 
 /** One remote workspace's usage, activity and unlanded work, from `scanRemoteWorkspaceUsage`. */
@@ -110,6 +126,24 @@ export function getRemoteWorkspaceReclaimableKb(usage: Readonly<RemoteWorkspaceU
       [...agent.reclaimable, ...(agent.strayCaches ?? [])].reduce((s, dir) => s + dir.sizeKb, 0),
     0,
   )
+}
+
+/** Expired processed parcels across a workspace's agents — what `clean-remote` would free there. */
+export function getRemoteWorkspaceExpiredParcelKb(usage: Readonly<RemoteWorkspaceUsage>): number {
+  return usage.agents.reduce(
+    (sum, agent) => sum + (agent.expiredParcels ?? []).reduce((s, p) => s + p.sizeKb, 0),
+    0,
+  )
+}
+
+/** Every agent's `handoff/` mailbox in a workspace, in KB (0 when the scan was not sized). */
+export function getRemoteWorkspaceMailboxKb(usage: Readonly<RemoteWorkspaceUsage>): number {
+  return usage.agents.reduce((sum, agent) => sum + (agent.mailboxKb ?? 0), 0)
+}
+
+/** Whether `name` is a single parcel directory name, safe to join under `processed/`. */
+export function isRemoteParcelName(name: string): boolean {
+  return /^[A-Za-z0-9._-]+$/.test(name) && name !== '.' && name !== '..'
 }
 
 /**
@@ -225,6 +259,7 @@ export function parseRemoteWorkspaceUsage(
   const agents = new Map<string, RemoteAgentUsage>()
   const candidates = new Map<string, string[]>()
   const strays = new Map<string, { path: string; idle: boolean }[]>()
+  const expired = new Map<string, string[]>()
   const duLines: { kb: number; path: string }[] = []
   let root: string | undefined
   let dedupes = false
@@ -271,6 +306,12 @@ export function parseRemoteWorkspaceUsage(
         candidates.set(agentId, [...(candidates.get(agentId) ?? []), path])
         break
       }
+      case 'QBEX': {
+        const [, agentId, name] = parts
+        if (!agentId || !name || !isRemoteParcelName(name)) break
+        expired.set(agentId, [...(expired.get(agentId) ?? []), name])
+        break
+      }
       case 'QBSC': {
         const [, agentId, idle, ...rest] = parts
         const path = rest.join('\t')
@@ -302,6 +343,21 @@ export function parseRemoteWorkspaceUsage(
       }))
       .filter((cache): cache is RemoteStrayCache => cache.sizeKb !== undefined)
       .sort((a, b) => b.sizeKb - a.sizeKb)
+  }
+  for (const agent of agents.values()) {
+    if (root === undefined) break
+    const base = `${root}/.quimby/agents/${agent.id}/handoff`
+    const parcels = (expired.get(agent.id) ?? [])
+      .map((name) => ({ name, sizeKb: sizeOf.get(`${base}/in/processed/${name}`) }))
+      .filter((parcel): parcel is RemoteExpiredParcel => parcel.sizeKb !== undefined)
+      .sort((a, b) => b.sizeKb - a.sizeKb)
+    if (parcels.length > 0) agent.expiredParcels = parcels
+    // The expired parcels are listed to `du` before their mailbox, so a deduping `du` leaves the
+    // mailbox line as the remainder — the same accounting as the workspace total below.
+    const handoffKb = sizeOf.get(base)
+    if (handoffKb !== undefined) {
+      agent.mailboxKb = dedupes ? handoffKb + parcels.reduce((s, p) => s + p.sizeKb, 0) : handoffKb
+    }
   }
   // With a deduping `du` the workspace line is only the remainder, so the total is every line; with
   // one that does not, the workspace line already counts everything on its own.
@@ -399,6 +455,46 @@ export async function removeRemoteStrayCaches(
 }
 
 /**
+ * Delete processed parcels from one remote agent's mailbox that `quimby sync` would sweep — the
+ * same rules, applied for workspaces nothing syncs any more. Each name is re-checked on the host
+ * immediately before its `rm`: still a real directory in `processed/`, opened by the agent (a parcel
+ * nobody read is unread work, never cache), and done for longer than `retentionMinutes`. Each removed
+ * name is appended to `processed.ledger` first, so a reply to that parcel still wakes its sender.
+ * Names travel on stdin, never the command line.
+ */
+export async function removeRemoteExpiredParcels(
+  location: Readonly<SSHLocation & { host: string }>,
+  workspaceId: string,
+  agentId: string,
+  names: readonly string[],
+  opts: Readonly<{ retentionMinutes: number }>,
+): Promise<{ removed: string[] }> {
+  const safe = names.filter(isRemoteParcelName)
+  if (safe.length === 0) return { removed: [] }
+  const dir = `"$HOME/.quimby/workspaces/"${sq(workspaceId)}"/.quimby/agents/"${sq(agentId)}`
+  const ageGuard =
+    opts.retentionMinutes > 0
+      ? `[ -n "$(find "$p" -maxdepth 0 -mmin +${minutes(opts.retentionMinutes)} 2>/dev/null </dev/null)" ] || continue; `
+      : ''
+  const out = await getSSHTransport(location).exec(
+    `cd ${dir} || exit 1; while IFS= read -r n; do [ -n "$n" ] || continue; ` +
+      'p="handoff/in/processed/$n"; [ -d "$p" ] && [ ! -L "$p" ] || continue; ' +
+      'grep -qxF "$n" handoff/in/.opened 2>/dev/null </dev/null || continue; ' +
+      ageGuard +
+      'printf \'%s\\n\' "$n" >> handoff/in/processed.ledger; rm -rf -- "./${p:?}" </dev/null; ' +
+      '[ -e "$p" ] || printf \'QBRM\\t%s\\n\' "$n"; done; true',
+    { input: `${safe.join('\n')}\n` },
+  )
+  const gone = new Set(
+    out
+      .split('\n')
+      .filter((line) => line.startsWith('QBRM\t'))
+      .map((line) => line.slice('QBRM\t'.length)),
+  )
+  return { removed: safe.filter((name) => gone.has(name)) }
+}
+
+/**
  * The warning a low-disk host earns, or null when it has room. Shared by the launch path and the
  * server so the threshold and the remedy read identically wherever the user meets them.
  */
@@ -467,6 +563,8 @@ export async function scanRemoteWorkspaceUsage(
     liveSessions?: ReadonlySet<string>
     /** How long a cache beside `repo/` must go unwritten to count as idle (default 24h). */
     cacheIdleMinutes?: number
+    /** How long a processed parcel is kept after being closed (default: the 7-day retention). */
+    mailboxRetentionMinutes?: number
   }> = {},
 ): Promise<RemoteWorkspaceUsage> {
   const live = opts.liveSessions ?? (await listRemoteLiveSessions(location))
@@ -477,6 +575,7 @@ export async function scanRemoteWorkspaceUsage(
       sizes,
       sizes && (opts.total ?? true),
       opts.cacheIdleMinutes ?? DEFAULT_CACHE_IDLE_MINUTES,
+      opts.mailboxRetentionMinutes ?? Math.ceil(getMailboxRetentionMs(undefined) / 60_000),
     ),
   )
   return parseRemoteWorkspaceUsage(id, out, live)
@@ -601,6 +700,7 @@ function remoteUsageScanScript(
   sizes: boolean,
   total: boolean,
   cacheIdleMinutes: number,
+  mailboxRetentionMinutes: number,
 ): string {
   const ignoredDirs = sizes
     ? [
@@ -636,6 +736,22 @@ function remoteUsageScanScript(
         'done;',
       ]
     : []
+  // Expired parcels first, then the whole mailbox, so a deduping `du` counts each parcel once and
+  // leaves the mailbox line as the remainder. Same rules as the sync sweep: opened, and past retention.
+  const retained =
+    mailboxRetentionMinutes > 0
+      ? `[ -n "$(find "$p" -maxdepth 0 -mmin +${minutes(mailboxRetentionMinutes)} 2>/dev/null)" ] || continue;`
+      : ''
+  const mailbox = sizes
+    ? [
+        'for p in "$a"/handoff/in/processed/*/; do [ -d "$p" ] || continue; p=${p%/}; n=${p##*/};',
+        'grep -qxF "$n" "$a/handoff/in/.opened" 2>/dev/null || continue;',
+        ...(retained ? [retained] : []),
+        `printf 'QBEX\\t%s\\t%s\\n' "$aid" "$n"; printf '%s\\n' "$p" >> "$tf";`,
+        'done;',
+        '[ -d "$a/handoff" ] && printf \'%s\\n\' "$a/handoff" >> "$tf";',
+      ]
+    : []
   const measure = sizes
     ? [
         `printf 'QBROOT\\t%s\\n' "$ws";`,
@@ -666,6 +782,7 @@ function remoteUsageScanScript(
     ...ignoredDirs,
     'fi;',
     ...strayCaches,
+    ...mailbox,
     // The agent's name lives in host state on the machine that owns it; the copy rendered into its
     // instructions is the host's only record, and lets an unclaimed workspace still read as names.
     `nm=$(sed -n '1s/^You are \\*\\*\\([^*]*\\)\\*\\*.*/\\1/p' "$a/CLAUDE.md" "$a/AGENTS.md" 2>/dev/null | head -n 1);`,

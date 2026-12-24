@@ -29,16 +29,20 @@ vi.mock('@quimbyhq/transport', async (importOriginal) => ({
 
 import type { RemoteWorkspaceUsage } from './remoteUsage'
 import {
+  getRemoteWorkspaceExpiredParcelKb,
   getRemoteWorkspaceLastActiveAt,
+  getRemoteWorkspaceMailboxKb,
   getRemoteWorkspaceReclaimableKb,
   getRemoteWorkspaceUnlandedWork,
   isReclaimableIgnoredPath,
   isReclaimableStrayCachePath,
+  isRemoteParcelName,
   isValidStorageMinFree,
   listRemoteAgentIds,
   parseRemoteDiskUsage,
   parseRemoteWorkspaceUsage,
   remoteDiskWarning,
+  removeRemoteExpiredParcels,
   removeRemoteReclaimableDirs,
   removeRemoteStrayCaches,
   resolveStorageMinFreeKb,
@@ -113,9 +117,34 @@ async function age(dir: string, hours: number): Promise<void> {
   await execa('find', [dir, '-type', 'f', '-exec', 'touch', '-d', `${hours} hours ago`, '{}', '+'])
 }
 
+// A processed parcel closed `ageHours` ago (the dir's own mtime, which `agent.sh inbox done` stamps),
+// optionally recorded in `.opened` as one the agent read.
+async function makeProcessedParcel(name: string, ageHours: number, opened = true): Promise<string> {
+  const inbox = join(fakeHome.dir, '.quimby/workspaces', WS, '.quimby/agents', AGENT, 'handoff/in')
+  const dir = join(inbox, 'processed', name)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'squashed.diff'), Buffer.alloc(64 * 1024))
+  await execa('touch', ['-d', `${ageHours} hours ago`, dir])
+  if (opened) await writeFile(join(inbox, '.opened'), `${name}\n`, { flag: 'a' })
+  return dir
+}
+
 function usage(partial: Partial<RemoteWorkspaceUsage> & { id: string }): RemoteWorkspaceUsage {
   return { present: true, agents: [], ...partial }
 }
+
+describe('getRemoteWorkspaceExpiredParcelKb', () => {
+  it('sums every agent, counting an agent with none as zero', () => {
+    const u = usage({
+      id: 'w',
+      agents: [
+        { id: 'a', live: false, reclaimable: [], expiredParcels: [{ name: 'p', sizeKb: 7 }] },
+        { id: 'b', live: false, reclaimable: [] },
+      ],
+    })
+    expect(getRemoteWorkspaceExpiredParcelKb(u)).toBe(7)
+  })
+})
 
 describe('getRemoteWorkspaceLastActiveAt', () => {
   it('takes the newest agent and is undefined when none recorded anything', () => {
@@ -129,6 +158,19 @@ describe('getRemoteWorkspaceLastActiveAt', () => {
       getRemoteWorkspaceLastActiveAt(usage({ id: 'w', agents: [live(5), live(9), live()] })),
     ).toBe(9)
     expect(getRemoteWorkspaceLastActiveAt(usage({ id: 'w', agents: [live()] }))).toBeUndefined()
+  })
+})
+
+describe('getRemoteWorkspaceMailboxKb', () => {
+  it('sums every measured mailbox', () => {
+    const u = usage({
+      id: 'w',
+      agents: [
+        { id: 'a', live: false, reclaimable: [], mailboxKb: 30 },
+        { id: 'b', live: false, reclaimable: [] },
+      ],
+    })
+    expect(getRemoteWorkspaceMailboxKb(u)).toBe(30)
   })
 })
 
@@ -196,6 +238,15 @@ describe('isReclaimableStrayCachePath', () => {
       '../other/target',
     ]) {
       expect(isReclaimableStrayCachePath(path)).toBe(false)
+    }
+  })
+})
+
+describe('isRemoteParcelName', () => {
+  it('accepts a parcel directory name and refuses anything that could leave processed/', () => {
+    expect(isRemoteParcelName('builder-1a2b3c4d')).toBe(true)
+    for (const n of ['', '.', '..', '../x', 'a/b', 'a b', '$(rm)']) {
+      expect(isRemoteParcelName(n)).toBe(false)
     }
   })
 })
@@ -311,6 +362,28 @@ describe('remoteDiskWarning', () => {
 
   it('honors a configured threshold', () => {
     expect(remoteDiskWarning(disk, { storage: { minFree: '4%' } }, 'r')).toBeNull()
+  })
+})
+
+describe('removeRemoteExpiredParcels', () => {
+  it('removes only opened parcels past retention, recording each name for replies', async () => {
+    await makeAgentRepo()
+    const expired = await makeProcessedParcel('builder-old', 24 * 8)
+    const recent = await makeProcessedParcel('builder-new', 1)
+    const unread = await makeProcessedParcel('builder-unread', 24 * 8, false)
+    const out = await removeRemoteExpiredParcels(
+      location,
+      WS,
+      AGENT,
+      ['builder-old', 'builder-new', 'builder-unread', '../repo'],
+      { retentionMinutes: 7 * 24 * 60 },
+    )
+    expect(out.removed).toEqual(['builder-old'])
+    expect(existsSync(expired)).toBe(false)
+    expect(existsSync(recent)).toBe(true)
+    expect(existsSync(unread)).toBe(true)
+    const ledger = await readFile(join(expired, '../../processed.ledger'), 'utf8')
+    expect(ledger).toBe('builder-old\n')
   })
 })
 
@@ -485,6 +558,33 @@ describe('scanRemoteWorkspaceUsage', () => {
     const ws = join(fakeHome.dir, '.quimby/workspaces', WS)
     const { stdout } = await execa('du', ['-sk', ws])
     expect(u.sizeKb).toBe(Number(stdout.split('\t')[0]))
+  })
+
+  it('measures the mailbox and finds the parcels a sync would sweep', async () => {
+    await makeAgentRepo()
+    await makeProcessedParcel('builder-old', 24 * 8)
+    await makeProcessedParcel('builder-new', 1)
+    await makeProcessedParcel('builder-unread', 24 * 8, false)
+    const u = await scanRemoteWorkspaceUsage(location, WS, { sizes: true, liveSessions: new Set() })
+    const [agent] = u.agents
+    expect(agent.expiredParcels?.map((p) => p.name)).toEqual(['builder-old'])
+    expect(agent.expiredParcels?.[0].sizeKb).toBeGreaterThanOrEqual(64)
+    // All three parcels are in the mailbox, whether or not they are expired.
+    expect(agent.mailboxKb).toBeGreaterThanOrEqual(3 * 64)
+    const agentDir = join(fakeHome.dir, '.quimby/workspaces', WS, '.quimby/agents', AGENT)
+    const { stdout } = await execa('du', ['-sk', join(agentDir, 'handoff')])
+    expect(agent.mailboxKb).toBe(Number(stdout.split('\t')[0]))
+  })
+
+  it('honors a configured retention, so a short window sweeps more', async () => {
+    await makeAgentRepo()
+    await makeProcessedParcel('builder-new', 1)
+    const u = await scanRemoteWorkspaceUsage(location, WS, {
+      sizes: true,
+      liveSessions: new Set(),
+      mailboxRetentionMinutes: 30,
+    })
+    expect(u.agents[0].expiredParcels?.map((p) => p.name)).toEqual(['builder-new'])
   })
 
   it('totals the workspace exactly as one du of it would, while walking it once', async () => {

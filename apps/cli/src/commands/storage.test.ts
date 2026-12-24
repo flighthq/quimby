@@ -32,6 +32,11 @@ vi.mock('@quimbyhq/runtimes', async (importOriginal) => ({
 const removeRemoteReclaimableDirs = vi.hoisted(() =>
   vi.fn(async (..._a: unknown[]) => ({ removed: ['target'], live: false })),
 )
+const removeRemoteExpiredParcels = vi.hoisted(() =>
+  vi.fn(async (_l: unknown, _w: unknown, _a: unknown, names: string[], _o?: unknown) => ({
+    removed: names,
+  })),
+)
 const removeRemoteStrayCaches = vi.hoisted(() =>
   vi.fn(async (_l: unknown, _w: unknown, _a: unknown, paths: string[], _o?: unknown) => ({
     removed: paths,
@@ -62,6 +67,7 @@ vi.mock('@quimbyhq/workspace', async (importOriginal) => ({
   scanRemoteWorkspaceUsage,
   listRemoteLiveSessions,
   getRemoteDiskUsage,
+  removeRemoteExpiredParcels,
   removeRemoteReclaimableDirs,
   removeRemoteStrayCaches,
   listRemoteAgentIds,
@@ -168,6 +174,29 @@ describe('runStorageListRemoteCommand', () => {
     expect(out).toContain('(no origin) [orphan-i]  unclaimed here')
     // The lane `prune-remote` cannot see must be visible and legible as such.
     expect(out).toContain('(no origin) [halfdone]  unclaimed here, no agents dir')
+  })
+
+  it('names a large mailbox and its expired share, and points at clean-remote', async () => {
+    loadState.mockResolvedValue({ id: 'active-id' })
+    listRemoteWorkspaces.mockResolvedValue([{ id: 'w1', agents: 1 }])
+    scanRemoteWorkspaceUsage.mockResolvedValue({
+      id: 'w1',
+      present: true,
+      sizeKb: 2 * 1024 * 1024,
+      agents: [
+        agent({
+          mailboxKb: 1024 * 1024,
+          expiredParcels: [{ name: 'builder-1a2b3c4d', sizeKb: 512 * 1024 }],
+        }),
+      ],
+    })
+    const { lines, restore } = captureLogs()
+    await runStorageListRemoteCommand({ args: { host: 'remote' } })
+    restore()
+
+    const out = lines.join('\n')
+    expect(out).toContain('2.0G (1.0G mailbox, 512.0M expired)')
+    expect(out).toMatch(/Reclaim 512\.0M of expired parcels .*clean-remote --host remote/)
   })
 
   it('lists fast (no du) and then measures each workspace, splitting out build output', async () => {
@@ -280,6 +309,36 @@ describe('runStorageCleanRemoteCommand', () => {
     )
     // What is kept is its own sentence, so it cannot read as part of what gets deleted.
     expect(out).toMatch(/\nIt keeps everything else: source files, commits, uncommitted changes/)
+  })
+
+  it('sweeps expired parcels even on a live agent, under the retention window', async () => {
+    scanRemoteWorkspaceUsage.mockResolvedValue({
+      id: 'w1',
+      present: true,
+      agents: [
+        agent({
+          live: true,
+          reclaimable: [{ path: 'target', sizeKb: 99 }],
+          expiredParcels: [{ name: 'builder-1a2b3c4d', sizeKb: 3 * 1024 }],
+        }),
+      ],
+    })
+    const { lines, restore } = captureLogs()
+    await runStorageCleanRemoteCommand({ args: { host: 'remote', force: true } })
+    restore()
+
+    // A live agent's build tree is left alone, but its expired parcels are what sync would sweep.
+    expect(removeRemoteReclaimableDirs).not.toHaveBeenCalled()
+    expect(removeRemoteExpiredParcels).toHaveBeenCalledWith(
+      expect.anything(),
+      'w1',
+      expect.any(String),
+      ['builder-1a2b3c4d'],
+      { retentionMinutes: 7 * 24 * 60 },
+    )
+    const out = lines.join('\n')
+    expect(out).toContain('1 expired parcel(s) in handoff/in/processed')
+    expect(out).toContain('(3.0M of it expired parcels)')
   })
 
   it('deletes with --force but leaves a live agent alone', async () => {
