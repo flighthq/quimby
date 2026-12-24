@@ -297,6 +297,37 @@ export class SSHTransport implements Transport {
     return stdout
   }
 
+  /**
+   * Run a command and hand its stdout to `onChunk` as UTF-8 text as it arrives, holding none of
+   * it. For output whose size is the agent's to decide — a whole working-tree diff — where
+   * {@link exec}'s buffering (stdout plus the interleaved `all` copy) is what took `quimby serve`
+   * past its heap limit. The text is decoded with a streaming decoder, so concatenating the chunks
+   * yields exactly what `exec` would have returned.
+   */
+  async execStream(
+    cmd: string,
+    onChunk: (text: string) => void,
+    opts?: { cwd?: string },
+  ): Promise<void> {
+    const remoteCmd = opts?.cwd ? `cd ${sp(opts.cwd)} && ${cmd}` : cmd
+    await remoteCall(
+      'ssh',
+      this.loc.host,
+      () =>
+        this.gated(async () => {
+          const decoder = new TextDecoder()
+          const sub = execa('ssh', [...this.sshFlags, this.loc.host, remoteCmd], {
+            buffer: { stdout: false, stderr: true },
+          })
+          sub.stdout.on('data', (chunk: Buffer) => onChunk(decoder.decode(chunk, { stream: true })))
+          await sub
+          const tail = decoder.decode()
+          if (tail) onChunk(tail)
+        }),
+      remoteCmd,
+    )
+  }
+
   async runInteractive(cmd: string, args: string[], cwd?: string): Promise<void> {
     const parts = [cmd, ...args].join(' ')
     const remoteCmd = cwd ? `cd ${sp(cwd)} && ${parts}` : parts

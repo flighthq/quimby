@@ -117,11 +117,14 @@ export async function getAgentWorkSummary(
       const rRepoDir = remoteAgentRepoDir(stateId, agent.id, agent.location.base)
       const [numstatOut, othersOut, countOut] = await Promise.all([
         transport.exec(`git diff --numstat quimby/seed`, { cwd: rRepoDir }),
-        transport.exec(`git ls-files --others --exclude-standard`, { cwd: rRepoDir }),
+        // Counted on the host, not listed back: an agent with a large non-ignored build tree has
+        // hundreds of thousands of untracked paths, and shipping that list to the poller for every
+        // agent at once (every agent is "changed" on server start) exhausted `quimby serve`'s heap.
+        transport.exec(`git ls-files --others --exclude-standard | wc -l`, { cwd: rRepoDir }),
         transport.exec(`git rev-list --count quimby/seed..HEAD`, { cwd: rRepoDir }),
       ])
       const tracked = parseNumstat(numstatOut)
-      const untracked = othersOut.split('\n').filter(Boolean).length
+      const untracked = parseInt(othersOut.trim(), 10) || 0
       return {
         files: tracked.files + untracked,
         insertions: tracked.insertions,

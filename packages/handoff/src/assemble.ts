@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readdir, readFile, rm } from 'node:fs/promises'
 
 import { HandoffError } from '@quimbyhq/errors'
@@ -193,19 +194,31 @@ export async function getWorkingParcelName(opts: {
   location?: Readonly<AgentLocation>
   projectId: string
 }): Promise<string | null> {
+  // Streamed straight into the hash rather than buffered: this runs on every `quimby serve` poll
+  // cycle for an `integrate:` agent, and the diff is the agent's whole binary working tree — an
+  // untracked build directory makes it hundreds of megabytes, and holding that (twice, over SSH)
+  // each cycle is what ran the server out of heap. Hashing the chunks in order with the same
+  // trailer is byte-for-byte `contentDigest([diff, '', 'ordinary'])`, so names still match.
+  const hash = createHash('sha256')
+  const feed = (text: string): void => {
+    hash.update(text)
+  }
   try {
     if (isSSH(opts.location)) {
       const transport = getSSHTransport(opts.location)
       const rRepoDir = remoteAgentRepoDir(opts.projectId, opts.codeSourceId, opts.location.base)
-      const diff = await remoteWorkingTreeDiff(transport, rRepoDir, 'quimby/seed')
-      return parcelName(opts.from, contentDigest([diff, '', 'ordinary']))
+      await withRemoteCapturedTree(transport, rRepoDir, 'quimby/seed', (tree) =>
+        transport.execStream(`git diff --binary quimby/seed ${tree}`, feed, { cwd: rRepoDir }),
+      )
+    } else {
+      const repoDir = getAgentRepoDir(opts.repoRoot, opts.codeSourceId)
+      await git.streamWorkingTreeDiff(repoDir, 'quimby/seed', feed, {
+        binary: true,
+        exclude: CAPTURE_EXCLUDE,
+      })
     }
-    const repoDir = getAgentRepoDir(opts.repoRoot, opts.codeSourceId)
-    const diff = await git.diffWorkingTree(repoDir, 'quimby/seed', {
-      binary: true,
-      exclude: CAPTURE_EXCLUDE,
-    })
-    return parcelName(opts.from, contentDigest([diff, '', 'ordinary']))
+    hash.update(NOTELESS_ORDINARY_TRAILER)
+    return parcelName(opts.from, hash.digest('hex'))
   } catch {
     return null
   }
@@ -262,6 +275,19 @@ async function remoteWorkingTreeDiff(
   rRepoDir: string,
   base: string,
 ): Promise<string> {
+  return withRemoteCapturedTree(transport, rRepoDir, base, (tree) =>
+    transport.exec(`git diff --binary ${base} ${tree}`, { cwd: rRepoDir }),
+  )
+}
+
+// Stage a remote agent's full working tree into a throwaway index, write a tree from it, and hand
+// that tree to `use` — shared by the buffered diff and the streamed digest.
+async function withRemoteCapturedTree<T>(
+  transport: SSHTransport,
+  rRepoDir: string,
+  base: string,
+  use: (tree: string) => Promise<T>,
+): Promise<T> {
   const idx = `/tmp/quimby-idx-${crypto.randomUUID()}`
   const ignored = `/tmp/quimby-ignored-${crypto.randomUUID()}`
   // Start from HEAD, then run bare `git add -A` in the throwaway index. The bare form lets Git
@@ -284,7 +310,7 @@ async function remoteWorkingTreeDiff(
         { cwd: rRepoDir },
       )
     ).trim()
-    return await transport.exec(`git diff --binary ${base} ${tree}`, { cwd: rRepoDir })
+    return await use(tree)
   } finally {
     await transport.exec(`rm -f ${idx} ${ignored}`).catch(() => {})
   }
@@ -294,3 +320,7 @@ async function remoteWorkingTreeDiff(
 // structurally, so a fresh project whose `.gitignore` lacks the entry can't leak
 // `.quimby` into a handoff/apply.
 const CAPTURE_EXCLUDE: readonly string[] = [QUIMBY_DIRNAME]
+
+// What `contentDigest([diff, '', 'ordinary'])` appends after the diff: the parts are NUL-joined,
+// with an empty note and the ordinary-parcel tag.
+const NOTELESS_ORDINARY_TRAILER = '\0\0ordinary'

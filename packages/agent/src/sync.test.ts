@@ -303,7 +303,7 @@ describe('getAgentWorkSummary', () => {
     const transport = {
       exec: vi.fn(async (cmd: string) => {
         if (cmd.includes('diff --numstat')) return '2\t1\tfile.ts\n-\t-\timg.png\n'
-        if (cmd.includes('ls-files --others')) return 'new1.txt\nnew2.txt\n'
+        if (cmd.includes('ls-files --others')) return '2\n'
         if (cmd.includes('rev-list --count')) return '3\n'
         return ''
       }),

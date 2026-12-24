@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events'
+
 import type { SSHLocation } from '@quimbyhq/types'
 import { exists } from '@quimbyhq/utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -156,6 +158,31 @@ describe('SSHTransport', () => {
         all: true,
       }),
     )
+  })
+
+  it('execStream hands stdout over as decoded chunks without buffering it', async () => {
+    // A multi-byte character split across two reads must come out whole.
+    const bytes = Buffer.from('caf\u00e9 diff\n')
+    const stdout = new EventEmitter()
+    const sub = Object.assign(
+      new Promise((resolve) => {
+        setImmediate(() => {
+          stdout.emit('data', bytes.subarray(0, 4))
+          stdout.emit('data', bytes.subarray(4))
+          resolve({})
+        })
+      }),
+      { stdout },
+    )
+    execa.mockReturnValueOnce(sub)
+
+    const chunks: string[] = []
+    await new SSHTransport(LOC).execStream('git diff', (t) => chunks.push(t), { cwd: '/work' })
+
+    expect(chunks.join('')).toBe('caf\u00e9 diff\n')
+    const [, args, opts] = callsTo('ssh')[0] as [string, string[], object]
+    expect(args[args.length - 1]).toBe("cd '/work' && git diff")
+    expect(opts).toEqual(expect.objectContaining({ buffer: { stdout: false, stderr: true } }))
   })
 
   it('exec surfaces the failed remote command output instead of the generic exec message', async () => {

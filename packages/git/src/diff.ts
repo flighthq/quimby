@@ -120,6 +120,29 @@ export async function getConflicts(cwd: string): Promise<string[]> {
     .map((l) => l.slice(3).trim())
 }
 
+/**
+ * {@link diffWorkingTree} without holding the diff: its output is handed to `onChunk` as UTF-8
+ * text as git writes it, so concatenating the chunks yields exactly the string `diffWorkingTree`
+ * returns. For callers that only need to digest the diff — an agent's untracked build output can
+ * make it arbitrarily large, and buffering it every poll cycle exhausted `quimby serve`'s heap.
+ */
+export async function streamWorkingTreeDiff(
+  cwd: string,
+  base: string,
+  onChunk: (text: string) => void,
+  opts?: { binary?: boolean; exclude?: readonly string[] },
+): Promise<void> {
+  await withCapturedTree(cwd, base, opts?.exclude, async (tree) => {
+    const args = ['diff', ...(opts?.binary ? ['--binary'] : []), base, tree]
+    const decoder = new TextDecoder()
+    const sub = execa('git', args, { cwd, buffer: { stdout: false, stderr: true } })
+    sub.stdout.on('data', (chunk: Buffer) => onChunk(decoder.decode(chunk, { stream: true })))
+    await sub
+    const tail = decoder.decode()
+    if (tail) onChunk(tail)
+  })
+}
+
 /** Changed-file count and total line deltas of a working-tree capture against a base. */
 export interface WorkingTreeStat {
   files: number

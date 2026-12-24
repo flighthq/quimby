@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,7 @@ import {
   diffWorkingTreeNumstat,
   formatPatch,
   getConflicts,
+  streamWorkingTreeDiff,
 } from './diff'
 import {
   addAll,
@@ -296,5 +298,21 @@ describe('getConflicts', () => {
   it('returns empty when the working tree has no conflicts', async () => {
     await makeCommit(dir, 'file.txt', 'content', 'initial')
     expect(await getConflicts(dir)).toEqual([])
+  })
+})
+
+describe('streamWorkingTreeDiff', () => {
+  it('streams exactly what diffWorkingTree returns, binary and non-UTF-8 content included', async () => {
+    await makeCommit(dir, 'file.txt', 'base\n', 'initial')
+    await writeFile(join(dir, 'file.txt'), 'changed caf\u00e9\n')
+    await writeFile(join(dir, 'latin1.txt'), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]))
+    await writeFile(join(dir, 'blob.bin'), randomBytes(200_000))
+    const head = (await revParse(dir, 'HEAD')).trim()
+
+    const chunks: string[] = []
+    await streamWorkingTreeDiff(dir, head, (text) => chunks.push(text), { binary: true })
+
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.join('')).toBe(await diffWorkingTree(dir, head, { binary: true }))
   })
 })
