@@ -145,6 +145,21 @@ describe('offerApplyBaseNudge', () => {
     expect(info).toHaveBeenCalledWith(expect.stringContaining('quimby sync builder --nudge'))
   })
 
+  // Diverged means nothing to replay: a wake cannot help, so it is not offered at all.
+  it('offers nothing for a diverged agent', async () => {
+    setTTY(true)
+    expect(
+      await offerApplyBaseNudge({
+        agent,
+        displayName: 'builder',
+        whenNonInteractive: 'print',
+        deferred: 'diverged',
+      }),
+    ).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(nudgeAgentSession).not.toHaveBeenCalled()
+  })
+
   // A stopped agent has no prompt to type into, and it will apply the base itself on next run —
   // so this reports that rather than implying the base is stuck.
   it('reports how it resolves itself when the agent is not running', async () => {
@@ -225,6 +240,39 @@ describe('offerApplyBaseNudgeAll', () => {
     expect(await offerApplyBaseNudgeAll({ agents: two, whenNonInteractive: 'print' })).toBe(1)
     expect(info).toHaveBeenCalledWith(expect.stringContaining('foreman'))
     expect(nudgeAgentSession).toHaveBeenCalledTimes(1)
+  })
+
+  // The reported confusion: diverged agents were lumped in with "applies the base itself on its
+  // next run", and the wake line named agents the output had not explained. Grouped by remedy, a
+  // diverged agent is never in the wake list, and every name in it appears just above.
+  it('groups by what would move each agent, and never offers to wake a diverged one', async () => {
+    setTTY(false)
+    const mk = (id: string) => ({ id, name: id, tmux: true }) as AgentState
+    hasAgentSession.mockImplementation(
+      (async (a: AgentState) => a.id !== 'manager' && a.id !== 'auditor') as never,
+    )
+    await offerApplyBaseNudgeAll({
+      agents: [
+        { agent: mk('foreman'), displayName: 'foreman', deferred: 'commits', commitsReplayed: 5 },
+        { agent: mk('manager'), displayName: 'manager', deferred: 'commits', commitsReplayed: 1 },
+        { agent: mk('builder3'), displayName: 'builder3', deferred: 'dirty' },
+        { agent: mk('auditor'), displayName: 'auditor', deferred: 'diverged' },
+        { agent: mk('builder5'), displayName: 'builder5', deferred: 'diverged' },
+      ],
+      whenNonInteractive: 'print',
+      decided: 'print',
+      baseCommit: '095990b3aaaa',
+    })
+    const lines = info.mock.calls.map((c) => String(c[0]))
+    expect(lines[0]).toBe('Base 095990b3 was delivered but not applied to 5 agent(s):')
+    expect(lines[1]).toContain(
+      'running: foreman (5 commit(s)), builder3 (uncommitted work); not running: manager (1 commit(s))',
+    )
+    expect(lines[2]).toContain('Diverged, nothing to replay — auditor (not running), builder5.')
+    expect(lines[2]).toContain('--current -f')
+    expect(lines[3]).toBe(
+      'To wake the running ones to apply it: quimby sync foreman builder3 --nudge',
+    )
   })
 
   it('does nothing at all when no deferred agent is running', async () => {

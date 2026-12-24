@@ -133,6 +133,19 @@ export interface SyncAlgorithmResult {
  * or unreplayed commits, and is exactly the wrong suggestion for a diverged base, where nothing
  * can be replayed onto a target the agent's history does not descend from.
  */
+/**
+ * The deferral reason alone, for one line of a sweep — where the remedies are said once in a
+ * grouped summary instead of being repeated (and cut off) on every agent's line.
+ */
+export function describeSyncDeferralBrief(
+  deferred: SyncDeferReason | undefined,
+  commitsReplayed = 0,
+): string {
+  if (deferred === 'diverged') return 'its base has diverged'
+  if (deferred === 'commits') return `${commitsReplayed} commit(s) of its own to rebase`
+  return 'uncommitted work'
+}
+
 export function describeSyncDeferral(
   name: string,
   deferred: SyncDeferReason | undefined,

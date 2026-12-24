@@ -103,7 +103,9 @@ export async function runSyncCommand({
     // no offer at all, which made `sync --all` look like it failed where `sync <agent>` succeeded:
     // both defer identically, and only the single-agent path went on to ask.
     const deferred = outcomes.filter((o) => o.outcome === 'delivered')
-    if (deferred.length === 1) {
+    // A sweep always gets the grouped summary, even with one deferred agent: its per-agent line was
+    // the brief form, so the remedies have to be said somewhere.
+    if (deferred.length === 1 && !sweep) {
       const agent = state.agents[deferred[0].name]
       if (agent) {
         await offerApplyBaseNudge({
@@ -114,14 +116,27 @@ export async function runSyncCommand({
           decided,
         })
       }
-    } else if (deferred.length > 1) {
+    } else if (deferred.length > 0) {
       await offerApplyBaseNudgeAll({
         agents: deferred.flatMap((o) => {
           const agent = state.agents[o.name]
-          return agent ? [{ agent, displayName: o.name, deferred: o.deferred }] : []
+          return agent
+            ? [
+                {
+                  agent,
+                  displayName: o.name,
+                  deferred: o.deferred,
+                  commitsReplayed: o.commitsReplayed,
+                },
+              ]
+            : []
         }),
         whenNonInteractive: 'print',
         decided,
+        // Named once in the header when the whole sweep got the same base.
+        ...(new Set(deferred.map((o) => o.baseCommit)).size === 1 && deferred[0].baseCommit
+          ? { baseCommit: deferred[0].baseCommit }
+          : {}),
       })
     }
   } catch (err) {

@@ -6,7 +6,7 @@ import type { QuimbyState } from '@quimbyhq/types'
 
 import { syncAgent } from './sync'
 import type { SyncDeferReason } from './syncAlgorithm'
-import { describeSyncDeferral } from './syncAlgorithm'
+import { describeSyncDeferral, describeSyncDeferralBrief } from './syncAlgorithm'
 
 export interface SyncAgentsOptions {
   state: Readonly<QuimbyState>
@@ -142,9 +142,14 @@ export async function syncAgents(
         // NOT fall through to the `newSeed === prevSeed` branch below, which would report "already
         // up to date" — the seed genuinely did not move, so the check is true and the sentence is a
         // lie. An advance the agent still has to make has to say so.
+        // A sweep says only the reason per agent; the remedies are grouped once by the caller.
+        // Repeated on every line they ran past the terminal width and were cut off.
         reporter.info(
-          `${name}: base delivered (${result.baseCommit.slice(0, 8)}) — not applied, ` +
-            describeSyncDeferral(name, result.deferred, result.commitsReplayed),
+          names.length > 1
+            ? `${name}: base delivered, not applied — ` +
+                describeSyncDeferralBrief(result.deferred, result.commitsReplayed)
+            : `${name}: base delivered (${result.baseCommit.slice(0, 8)}) — not applied, ` +
+                describeSyncDeferral(name, result.deferred, result.commitsReplayed),
         )
         outcomes.push({
           name,

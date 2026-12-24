@@ -75,6 +75,8 @@ export async function offerApplyBaseNudge(
   opts: Readonly<Omit<ConflictNudgeOptions, 'syncRef'> & { deferred?: SyncDeferReason }>,
 ): Promise<boolean> {
   const { agent, displayName } = opts
+  // Diverged: nothing to replay, so a wake cannot help. The sync line already named the remedy.
+  if (opts.deferred === 'diverged') return false
   return offerNudge({
     agent,
     displayName,
@@ -122,18 +124,22 @@ function deferralNote(deferred: SyncDeferReason | undefined, displayName: string
 }
 
 /**
- * The sweep counterpart: ONE offer covering every agent a multi-agent sync deferred.
+ * The sweep counterpart: ONE summary — and at most one offer — covering every agent a multi-agent
+ * sync deferred.
  *
- * `sync --all` used to report the deferred count and point at `quimby sync <agent>`, on the
- * reasoning that a prompt per agent would be unbearable on a busy fleet. That reasoning is right
- * and the conclusion was wrong: it left the sweep unable to do the one thing that makes the
- * per-agent command work. Running `quimby sync --all` and then `quimby sync foreman` produces the
- * SAME deferral twice — the second only looks like it succeeded because it offers this nudge. So
- * the sweep reads as broken and the single sync as the fix, when the difference is entirely the
- * prompt.
+ * The agents are grouped by what would actually move them, because the reasons call for different
+ * things and a flat list hid that:
  *
- * One prompt for the whole set keeps the original concern satisfied: a fleet of ten deferred agents
- * asks once, not ten times, and the names are listed so it is clear what is being woken.
+ * - **Work of its own to rebase** (commits, or a dirty tree): the agent applies the base itself with
+ *   `./agent.sh rebase`, so a RUNNING one is worth waking and a stopped one does it on its next run.
+ *   `--apply` does it from the host instead, keeping the work.
+ * - **Diverged**: the target is not a fast-forward from where the agent sits, so there is nothing to
+ *   replay. Waking it cannot help, and it will not sort itself out on its next run either — it was
+ *   listed among the "applies the base itself" agents and offered a nudge, both wrong. It needs
+ *   `--current -f`, said once for the group.
+ *
+ * Only the running agents in the first group are offered a wake, and the offer names them, so the
+ * "wake them" line can never name an agent the summary has not just explained.
  */
 export async function offerApplyBaseNudgeAll(
   opts: Readonly<{
@@ -141,28 +147,52 @@ export async function offerApplyBaseNudgeAll(
       agent: Readonly<AgentState>
       displayName: string
       deferred?: SyncDeferReason
+      commitsReplayed?: number
     }>
     whenNonInteractive: 'nudge' | 'print'
     /** As on {@link ConflictNudgeOptions.decided}. */
     decided?: 'nudge' | 'print'
+    /** The delivered base, when every agent got the same one — named once in the header. */
+    baseCommit?: string
   }>,
 ): Promise<number> {
-  // Only agents with a live session can be typed into. A stopped one applies the base on its next
-  // run, so it is reported rather than counted as something the prompt could act on.
-  const live: {
-    agent: Readonly<AgentState>
-    displayName: string
-    deferred?: SyncDeferReason
-  }[] = []
+  const diverged: string[] = []
+  const live: { agent: Readonly<AgentState>; displayName: string; reason: string }[] = []
   const stopped: string[] = []
   for (const entry of opts.agents) {
-    if (await hasAgentSession(entry.agent)) live.push(entry)
-    else stopped.push(entry.displayName)
+    const running = await hasAgentSession(entry.agent)
+    if (entry.deferred === 'diverged') {
+      diverged.push(running ? entry.displayName : `${entry.displayName} (not running)`)
+      continue
+    }
+    const reason =
+      entry.deferred === 'commits'
+        ? `${entry.commitsReplayed ?? 0} commit(s)`
+        : entry.deferred === 'dirty'
+          ? 'uncommitted work'
+          : ''
+    const label = reason ? `${entry.displayName} (${reason})` : entry.displayName
+    if (running) live.push({ agent: entry.agent, displayName: entry.displayName, reason: label })
+    else stopped.push(label)
   }
-  if (stopped.length > 0) {
+
+  const base = opts.baseCommit ? ` ${opts.baseCommit.slice(0, 8)}` : ''
+  logger.info(`Base${base} was delivered but not applied to ${opts.agents.length} agent(s):`)
+  if (live.length + stopped.length > 0) {
+    const parts = [
+      ...(live.length > 0 ? [`running: ${live.map((e) => e.reason).join(', ')}`] : []),
+      ...(stopped.length > 0 ? [`not running: ${stopped.join(', ')}`] : []),
+    ]
     logger.info(
-      `${stopped.join(', ')} — not running; each applies the base itself on its next run ` +
-        '(`./agent.sh rebase`).',
+      `  Work of their own to rebase — ${parts.join('; ')}. Each applies it with ` +
+        '`./agent.sh rebase` (a stopped one on its next run); `quimby sync <agent> --apply` does it ' +
+        'from here, keeping the work.',
+    )
+  }
+  if (diverged.length > 0) {
+    logger.info(
+      `  Diverged, nothing to replay — ${diverged.join(', ')}. Waking them will not help: ` +
+        '`quimby sync <agent> --current -f` resets onto the branch (discards their work).',
     )
   }
   if (live.length === 0) return 0
@@ -170,7 +200,7 @@ export async function offerApplyBaseNudgeAll(
   const names = live.map((e) => e.displayName).join(', ')
   // `--nudge` re-runs the sync (a no-op for an agent already holding the base) and wakes them —
   // one command, rather than one per agent.
-  const fallback = `To wake them to apply it: quimby sync ${live.map((e) => e.displayName).join(' ')} --nudge`
+  const fallback = `To wake the running ones to apply it: quimby sync ${live.map((e) => e.displayName).join(' ')} --nudge`
   const interactive = Boolean(process.stdout.isTTY && process.stdin.isTTY)
   const decision = opts.decided ?? (interactive ? undefined : opts.whenNonInteractive)
   if (decision === 'print') {

@@ -238,6 +238,32 @@ describe('syncAgents', () => {
     expect(events.at(-1)?.message).toContain('quimby sync alice --apply')
   })
 
+  // In a sweep the remedies are said once, grouped, by the caller — repeated per agent they buried
+  // which agents needed what. So each line carries only its reason.
+  it('gives each agent only its reason in a sweep', async () => {
+    const { reporter, events } = collectingReporter()
+    mockedSync.mockResolvedValue({
+      newSeed: 'old',
+      rebased: false,
+      commitsReplayed: 4,
+      baseCommit: 'basecommit',
+      applied: false,
+      deferred: 'commits',
+      edgesUpdated: false,
+    })
+    await syncAgents(
+      opts({
+        all: true,
+        names: [],
+        state: stateWith({ alice: { seedCommit: 'old' }, bob: { seedCommit: 'old' } }),
+      }),
+      reporter,
+    )
+    const lines = events.map((e) => e.message)
+    expect(lines).toContain('alice: base delivered, not applied — 4 commit(s) of its own to rebase')
+    expect(lines.some((l) => l.includes('--apply'))).toBe(false)
+  })
+
   // Every SSH agent on a host shares one remote project root, so the sweep must carry ONE memo
   // across the whole run — otherwise each agent re-pushes the identical tree, multiplying the wall
   // time and the exposure to a transient rsync failure that turns an agent into a `skipped`.
