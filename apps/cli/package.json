@@ -1,6 +1,6 @@
 {
   "name": "quimby",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Orchestrate multiple AI agents working on a single project in isolated environments — local or remote",
   "license": "MIT",
   "type": "module",
