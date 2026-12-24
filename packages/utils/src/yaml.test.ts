@@ -1,4 +1,4 @@
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -42,6 +42,18 @@ describe('readYaml', () => {
 })
 
 describe('writeYaml', () => {
+  it('never leaves a torn file when writes of different lengths overlap', async () => {
+    const file = join(dir, 'race.yaml')
+    const writes = Array.from({ length: 40 }, (_, i) =>
+      writeYaml(file, { stamp: 'x'.repeat(i % 2 === 0 ? 5_000 : 10), i }),
+    )
+    await Promise.all(writes)
+    const result = await readYaml<{ stamp: string; i: number }>(file)
+    expect(typeof result.i).toBe('number')
+    expect(result.stamp).toBe('x'.repeat(result.i % 2 === 0 ? 5_000 : 10))
+    expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([])
+  })
+
   it('serializes an object to a YAML file', async () => {
     const file = join(dir, 'out.yaml')
     await writeYaml(file, { key: 'value' })

@@ -1,5 +1,5 @@
 import { getProjectRegistryPath, getStorageWorkspaceDir } from '@quimbyhq/paths'
-import { ensureDir, exists, readYaml, writeYaml } from '@quimbyhq/utils'
+import { ensureDir, exists, readYaml, withDirLock, writeYaml } from '@quimbyhq/utils'
 import { dirname } from 'pathe'
 
 export interface ProjectRegistryEntry {
@@ -33,29 +33,33 @@ export async function registerProject(
     Omit<ProjectRegistryEntry, 'storagePath' | 'lastSeenAt'> & { lastSeenAt?: string }
   >,
 ): Promise<ProjectRegistryEntry> {
-  const registry = await loadProjectRegistry()
-  const now = entry.lastSeenAt ?? new Date().toISOString()
-  const existing = registry.projects?.[entry.id]
-  const saved: ProjectRegistryEntry = {
-    id: entry.id,
-    repoRoot: entry.repoRoot,
-    sourceRepo: entry.sourceRepo,
-    ...(entry.sourceRef ? { sourceRef: entry.sourceRef } : {}),
-    storagePath: getStorageWorkspaceDir(entry.id),
-    createdAt: existing?.createdAt ?? entry.createdAt,
-    lastSeenAt: now,
-  }
-  registry.projects = { ...(registry.projects ?? {}), [entry.id]: saved }
-  await saveProjectRegistry(registry)
-  return saved
+  return withProjectRegistryLock(async () => {
+    const registry = await loadProjectRegistry()
+    const now = entry.lastSeenAt ?? new Date().toISOString()
+    const existing = registry.projects?.[entry.id]
+    const saved: ProjectRegistryEntry = {
+      id: entry.id,
+      repoRoot: entry.repoRoot,
+      sourceRepo: entry.sourceRepo,
+      ...(entry.sourceRef ? { sourceRef: entry.sourceRef } : {}),
+      storagePath: getStorageWorkspaceDir(entry.id),
+      createdAt: existing?.createdAt ?? entry.createdAt,
+      lastSeenAt: now,
+    }
+    registry.projects = { ...(registry.projects ?? {}), [entry.id]: saved }
+    await saveProjectRegistry(registry)
+    return saved
+  })
 }
 
 export async function unregisterProject(id: string): Promise<boolean> {
-  const registry = await loadProjectRegistry()
-  if (!registry.projects?.[id]) return false
-  delete registry.projects[id]
-  await saveProjectRegistry(registry)
-  return true
+  return withProjectRegistryLock(async () => {
+    const registry = await loadProjectRegistry()
+    if (!registry.projects?.[id]) return false
+    delete registry.projects[id]
+    await saveProjectRegistry(registry)
+    return true
+  })
 }
 
 export function listRegistryProjects(registry: Readonly<ProjectRegistry>): ProjectRegistryEntry[] {
@@ -90,3 +94,19 @@ function contradicts(entry: Readonly<ProjectRegistryEntry>, sourceRepo?: string)
   if (!sourceRepo || !entry.sourceRepo) return false
   return entry.sourceRepo !== sourceRepo
 }
+
+// The registry is one file shared by every quimby process on the machine, and register/unregister
+// are read-modify-write: without serializing them, two processes each load the old registry and the
+// later save silently drops the other's entry. Atomic writes keep the file parseable; this keeps it
+// complete. A lock that cannot be taken in time (a wedged holder younger than the stale window)
+// degrades to the unlocked update rather than failing the command that needed the registry.
+async function withProjectRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
+  const lockDir = `${getProjectRegistryPath()}.lock`
+  await ensureDir(dirname(lockDir))
+  const result = await withDirLock(lockDir, async () => ({ value: await fn() }), {
+    waitMs: REGISTRY_LOCK_WAIT_MS,
+  })
+  return result === null ? fn() : result.value
+}
+
+const REGISTRY_LOCK_WAIT_MS = 10_000

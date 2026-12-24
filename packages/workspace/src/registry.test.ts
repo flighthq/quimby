@@ -157,6 +157,22 @@ describe('loadProjectRegistry', () => {
 })
 
 describe('registerProject', () => {
+  it('keeps every entry when many registrations overlap', async () => {
+    const ids = Array.from({ length: 20 }, (_, i) => `concurrent-${i}`)
+    await Promise.all(
+      ids.map((id) =>
+        registerProject({
+          id,
+          repoRoot: `/repos/${id}`,
+          sourceRepo: `/src/${id}`,
+          createdAt: '2024-01-01T00:00:00.000Z',
+        }),
+      ),
+    )
+    const onDisk = await readYaml<ProjectRegistry>(getProjectRegistryPath())
+    expect(Object.keys(onDisk.projects ?? {}).sort()).toEqual([...ids].sort())
+  })
+
   it('creates an entry with a computed storagePath and a lastSeenAt', async () => {
     const saved = await registerProject({
       id: 'proj-1',
